@@ -16,7 +16,7 @@
 
 ## Запуск локально
 
-Нужны Python 3.12+, `pdftotext` и `pdftoppm` (пакет `poppler-utils`), доступ к API Anthropic и шесть PDF заказчика. PDF **не входят в репозиторий**. Их следует поместить в отдельную закрытую папку и указать её в `MANUALS_DIR`. Имена файлов должны соответствовать списку в `app/rag.py`. Не публикуйте извлечённый текст или поисковый индекс.
+Нужны Python 3.12+, `pdftotext` и `pdftoppm` (пакет `poppler-utils`), доступ к OpenAI через gateway и шесть PDF заказчика. PDF **не входят в репозиторий**. Их следует поместить в отдельную закрытую папку и указать её в `MANUALS_DIR`. Имена файлов должны соответствовать списку в `app/rag.py`. Не публикуйте извлечённый текст или поисковый индекс.
 
 ```bash
 python3 -m venv .venv
@@ -24,7 +24,7 @@ python3 -m venv .venv
 cp .env.example .env
 ```
 
-В `.env` укажите `MANUALS_DIR`, `INDEX_DIR`, `STATE_DB`, `ANTHROPIC_API_KEY` или `ANTHROPIC_API_KEY_FILE`. Путь к каталогу и ключ остаются локальными, `.env` игнорируется Git.
+В `.env` укажите `MANUALS_DIR`, `INDEX_DIR`, `STATE_DB`, `OPENAI_GATEWAY_URL`, `OPENAI_MODEL` и `OPENAI_GATEWAY_TOKEN_FILE`. Ключ OpenAI хранится только на сервере gateway; приложению нужен отдельный токен доступа к gateway. `.env` игнорируется Git.
 
 Соберите приватный индекс один раз:
 

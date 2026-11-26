@@ -12,7 +12,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-import anthropic
 import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
@@ -30,10 +29,11 @@ INDEX_DIR = Path(os.getenv("INDEX_DIR", ROOT / "indexes"))
 STATE_DB = Path(os.getenv("STATE_DB", ROOT / "private_data" / "tickets.sqlite3"))
 ML_URL = os.getenv("MOCK_ML_URL", "http://127.0.0.1:8001").rstrip("/")
 TOIR_URL = os.getenv("MOCK_TOIR_URL", "http://127.0.0.1:8002").rstrip("/")
-MODEL = os.getenv("ANTHROPIC_MODEL", "claude-sonnet-4-6")
-API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
-if not API_KEY and os.getenv("ANTHROPIC_API_KEY_FILE"):
-    API_KEY = Path(os.environ["ANTHROPIC_API_KEY_FILE"]).read_text().strip()
+MODEL = os.getenv("OPENAI_MODEL", "gpt-5.6-sol")
+GATEWAY_URL = os.getenv("OPENAI_GATEWAY_URL", "").rstrip("/")
+GATEWAY_TOKEN = os.getenv("OPENAI_GATEWAY_TOKEN", "")
+if not GATEWAY_TOKEN and os.getenv("OPENAI_GATEWAY_TOKEN_FILE"):
+    GATEWAY_TOKEN = Path(os.environ["OPENAI_GATEWAY_TOKEN_FILE"]).read_text().strip()
 
 VEHICLES = json.loads(DATA_PATH.read_text(encoding="utf-8"))["vehicles"]
 VEHICLE_BY_ID = {v["vehicle_id"]: v for v in VEHICLES}
@@ -76,6 +76,11 @@ TOOLS = [
       "required": ["conclusion", "urgency", "operations", "spare_parts", "source_ids"]}},
     {"name": "submit_ticket", "description": "Отправить ранее показанный черновик в Mock ТОиР только после отдельного нажатия механиком кнопки подтверждения. Возвращает номер заявки.",
      "input_schema": {"type": "object", "properties": {}}},
+]
+RESPONSE_TOOLS = [
+    {"type": "function", "name": tool["name"], "description": tool["description"],
+     "parameters": tool["input_schema"], "strict": False}
+    for tool in TOOLS
 ]
 
 
@@ -266,7 +271,7 @@ def vehicles():
 @app.get("/api/health")
 def health():
     return {"status": "ok", "vehicles": len(VEHICLES), "manual_index": (INDEX_DIR / "manual_index.pkl").is_file(),
-            "llm_configured": bool(API_KEY), "model": MODEL}
+            "llm_configured": bool(GATEWAY_URL and GATEWAY_TOKEN), "model": MODEL}
 
 
 @app.get("/api/vehicle/{vehicle_id}/history")
@@ -331,35 +336,50 @@ def source_page(browser_id: str, source_id: str):
 
 @app.post("/api/agent")
 def agent(req: AgentRequest):
-    if not API_KEY:
-        raise HTTPException(503, "Не настроен ключ LLM")
+    if not GATEWAY_URL or not GATEWAY_TOKEN:
+        raise HTTPException(503, "Не настроен доступ к OpenAI gateway")
     state = _state(req.browser_id, req.vehicle_id, req.session_id)
-    client = anthropic.Anthropic(api_key=API_KEY, timeout=45.0, max_retries=1)
-    messages: list[dict[str, Any]] = list(state["history"][-8:])
-    messages.append({"role": "user", "content": req.message})
+    input_items: list[dict[str, Any]] = list(state["history"][-8:])
+    input_items.append({"role": "user", "content": req.message})
     answer = "Не удалось завершить ответ агента. Повторите запрос."
     called_tools: list[str] = []
-    for _ in range(6):
-        try:
-            response = client.messages.create(model=MODEL, max_tokens=1400, system=_system(state, req.confirm_ticket),
-                                              tools=TOOLS, messages=messages)
-        except anthropic.APIError as exc:
-            raise HTTPException(502, f"LLM API: {type(exc).__name__}") from exc
-        state["usage"]["input_tokens"] += response.usage.input_tokens
-        state["usage"]["output_tokens"] += response.usage.output_tokens
-        blocks = [block.model_dump(exclude_none=True) for block in response.content]
-        tool_blocks = [block for block in blocks if block["type"] == "tool_use"]
-        if not tool_blocks:
-            answer = "\n".join(block["text"] for block in blocks if block["type"] == "text").strip() or answer
-            break
-        messages.append({"role": "assistant", "content": blocks})
-        results = []
-        for block in tool_blocks:
-            called_tools.append(block["name"])
-            outcome = _call_tool(block["name"], block.get("input", {}), state, req.confirm_ticket)
-            results.append({"type": "tool_result", "tool_use_id": block["id"],
-                            "content": json.dumps(outcome, ensure_ascii=False)})
-        messages.append({"role": "user", "content": results})
+    with httpx.Client(timeout=75.0) as client:
+        for _ in range(6):
+            payload = {"model": MODEL, "instructions": _system(state, req.confirm_ticket),
+                       "input": input_items, "tools": RESPONSE_TOOLS,
+                       "max_output_tokens": 1800, "reasoning": {"effort": "none"}, "store": False}
+            try:
+                response = client.post(f"{GATEWAY_URL}/v1/responses",
+                                       headers={"Authorization": f"Bearer {GATEWAY_TOKEN}"}, json=payload)
+                response.raise_for_status()
+                result = response.json()
+            except (httpx.HTTPError, ValueError) as exc:
+                raise HTTPException(502, f"OpenAI gateway: {type(exc).__name__}") from exc
+            if result.get("status") != "completed" or not isinstance(result.get("output"), list):
+                raise HTTPException(502, "OpenAI gateway вернул незавершённый ответ")
+            usage = result.get("usage") or {}
+            state["usage"]["input_tokens"] += usage.get("input_tokens", 0)
+            state["usage"]["output_tokens"] += usage.get("output_tokens", 0)
+            output_items = result["output"]
+            input_items.extend(output_items)
+            tool_calls = [item for item in output_items if item.get("type") == "function_call"]
+            if not tool_calls:
+                texts = [part.get("text", "") for item in output_items if item.get("type") == "message"
+                         for part in item.get("content", []) if part.get("type") == "output_text"]
+                answer = "\n".join(texts).strip() or answer
+                break
+            for call in tool_calls:
+                name = call.get("name", "")
+                try:
+                    args = json.loads(call.get("arguments", "{}"))
+                    if not isinstance(args, dict):
+                        raise ValueError("arguments must be an object")
+                    outcome = _call_tool(name, args, state, req.confirm_ticket)
+                except ValueError:
+                    outcome = {"error": "Некорректные аргументы инструмента"}
+                called_tools.append(name)
+                input_items.append({"type": "function_call_output", "call_id": call["call_id"],
+                                    "output": json.dumps(outcome, ensure_ascii=False)})
     state["history"] += [{"role": "user", "content": req.message}, {"role": "assistant", "content": answer}]
     diagnosis = state["diagnosis"]
     if diagnosis and (diagnosis["status"] == "check_failed" or diagnosis["signal_quality"] == "bad"):
