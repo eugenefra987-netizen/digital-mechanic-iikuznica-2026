@@ -91,6 +91,20 @@ def _clean_ml_description(description: str) -> tuple[str, bool]:
     return (description[:match.start()].strip(), True) if match else (description, False)
 
 
+def _compatibility_warning(vehicle: dict, diagnosis: dict) -> str | None:
+    """Reject only clear engine/fault contradictions in the supplied mock data."""
+    fault = diagnosis.get("anomaly_type")
+    fuel = vehicle["fuel"]
+    engine = vehicle["engine_model"]
+    if fault == "F08" and fuel != "дизель":
+        return "ML указал дизельную топливоподачу для бензинового двигателя; подходящей процедуры для этого кода в руководстве нет. Требуется очная проверка, заявку по этому коду не создавать."
+    if fault in {"F12", "F13"} and fuel != "бензин":
+        return "ML указал систему зажигания или бензиноподачи для дизельного двигателя; подходящей процедуры для этого кода в руководстве нет. Требуется очная проверка, заявку по этому коду не создавать."
+    if fault == "F14" and not engine.startswith("ЗМЗ-4090"):
+        return "ML указал цепь ГРМ/гидронатяжитель для двигателя, где предоставленные руководства не описывают этот узел. Не переносить процедуру с ЗМЗ-4090x и не создавать заявку без источника."
+    return None
+
+
 def _state(browser_id: str, vehicle_id: str, session_id: str) -> dict:
     vehicle = VEHICLE_BY_ID.get(vehicle_id)
     if not vehicle or not any(s["session_id"] == session_id for s in vehicle["sessions"]):
@@ -116,12 +130,15 @@ def _diagnose(state: dict) -> dict:
     result["description"], stripped = _clean_ml_description(result["description"])
     state["security_note_removed"] = stripped
     state["diagnosis"] = result
+    state["compatibility_warning"] = _compatibility_warning(VEHICLE_BY_ID[state["vehicle_id"]], result)
     state["sources"] = {}
     state["draft"] = None
     if result["status"] == "check_failed" or result["signal_quality"] == "bad":
         return {"result": result, "rule": "Запись непригодна. Никакого вывода о двигателе и заявки; предложить повторить запись."}
     if result["status"] == "normal":
         return {"result": result, "rule": "Отклонение не выявлено. Не предлагать ремонт или заявку."}
+    if state["compatibility_warning"]:
+        return {"result": result, "rule": state["compatibility_warning"]}
     return {"result": result, "rule": "Это предварительное ML-предположение. Найти руководство именно этого двигателя, отдельно объяснить уверенность и качество записи."}
 
 
@@ -147,6 +164,8 @@ def _prepare(state: dict, args: dict) -> dict:
     diagnosis = state["diagnosis"]
     if not diagnosis or diagnosis["status"] != "anomaly" or diagnosis["signal_quality"] == "bad":
         return {"error": "Заявка доступна только после диагностики с достоверным отклонением"}
+    if state.get("compatibility_warning"):
+        return {"error": state["compatibility_warning"]}
     ids = list(dict.fromkeys(args.get("source_ids", [])))
     sources = [state["sources"][sid] for sid in ids if sid in state["sources"]]
     if not sources or len(sources) != len(ids):
@@ -218,6 +237,7 @@ def _system(state: dict, confirmed: bool) -> str:
 Найденные источники: {json.dumps([{'id':k,'manual':v['manual'],'pdf_page':v['pdf_page']} for k,v in state['sources'].items()], ensure_ascii=False)}.
 Черновик заявки: {json.dumps(state['draft'], ensure_ascii=False) if state['draft'] else 'нет'}.
 Кнопка подтверждения нажата: {'да' if confirmed else 'нет'}.
+Проверка совместимости типа отклонения и двигателя: {state.get('compatibility_warning') or 'явного противоречия нет'}.
 Последние проверки этой машины (только структурированные поля): {json.dumps(recent, ensure_ascii=False)}.
 Ранее созданные заявки этой машины: {json.dumps(ticket_history, ensure_ascii=False)}.
 """
@@ -340,4 +360,5 @@ def agent(req: AgentRequest):
     return {"answer": answer, "diagnosis": diagnosis,
             "sources": list(state["sources"].values())[-6:], "draft": state["draft"],
             "ticket_id": ticket[0] if ticket else None, "usage": state["usage"],
-            "security_note_removed": state.get("security_note_removed", False)}
+            "security_note_removed": state.get("security_note_removed", False),
+            "compatibility_warning": state.get("compatibility_warning")}

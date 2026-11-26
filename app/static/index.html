@@ -172,7 +172,7 @@
       const d = data.diagnosis;
       const label = {normal:'Норма',anomaly:'Отклонение',check_failed:'Сбой записи'}[d.status];
       $('diagnosis').className = `diagnosis ${d.status}`;
-      $('diagnosis').innerHTML = `<b>${esc(label)}${d.anomaly_title ? ' · '+esc(d.anomaly_title) : ''}</b><p>${esc(d.description)}</p><p>Отклонение: ${d.anomaly_score == null ? '—' : Math.round(d.anomaly_score*100)+'%'} · Уверенность: ${d.confidence == null ? '—' : Math.round(d.confidence*100)+'%'}</p><p>Качество записи: ${esc(d.signal_quality)} · Модель: ${esc(d.model_version)}</p>`;
+      $('diagnosis').innerHTML = `<b>${esc(label)}${d.anomaly_title ? ' · '+esc(d.anomaly_title) : ''}</b><p>${esc(d.description)}</p><p>Отклонение: ${d.anomaly_score == null ? '—' : Math.round(d.anomaly_score*100)+'%'} · Уверенность: ${d.confidence == null ? '—' : Math.round(d.confidence*100)+'%'}</p><p>Качество записи: ${esc(d.signal_quality)} · Модель: ${esc(d.model_version)}</p>${data.compatibility_warning ? `<p><strong>Ограничение:</strong> ${esc(data.compatibility_warning)}</p>` : ''}`;
     }
     if (data.sources?.length) $('sources').innerHTML = data.sources.map(s => `<div class="source"><b>${esc(s.manual)} · PDF-стр. ${s.pdf_page}</b><p>${esc(s.text)}</p><a href="/api/source/${encodeURIComponent(browserId)}/${encodeURIComponent(s.id)}/page" target="_blank" rel="noopener">Открыть страницу ↗</a></div>`).join('');
     if (data.draft) {

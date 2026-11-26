@@ -120,7 +120,7 @@ class ManualIndex:
             if score < 0.075 or key in used:
                 continue
             used.add(key)
-            hits.append({"id": f"S{len(hits)+1}", "manual": r["manual"],
+            hits.append({"id": f"S{len(hits)+1}", "manual": r["manual"], "filename": r["filename"],
                          "pdf_page": r["pdf_page"], "text": r["text"],
                          "score": round(score, 3)})
             if len(hits) >= limit:
