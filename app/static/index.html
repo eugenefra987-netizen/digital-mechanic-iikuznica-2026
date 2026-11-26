@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Цифровой механик · НейроДВС</title>
+  <style>
+    :root { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #182433; background: #f5f7f9; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    button, select, input { font: inherit; }
+    button { cursor: pointer; }
+    .shell { min-height: 100vh; display: grid; grid-template-columns: 308px minmax(0,1fr) 350px; }
+    .sidebar { background: #123049; color: #fff; padding: 24px 20px; }
+    .brand { display: flex; gap: 12px; align-items: center; margin-bottom: 34px; }
+    .mark { display: grid; place-items: center; width: 39px; height: 39px; border-radius: 12px; background: #38b9a7; font-size: 21px; font-weight: 800; }
+    .brand strong { display: block; font-size: 17px; }
+    .brand span { color: #a7c2d2; font-size: 12px; }
+    .side-label { text-transform: uppercase; letter-spacing: .09em; color: #9cb8c7; font-size: 11px; font-weight: 700; margin: 20px 0 9px; }
+    .sidebar select { width: 100%; padding: 12px; border-radius: 10px; color: #172f42; background: #fff; border: 0; outline: none; }
+    .vehicle-card { margin-top: 17px; border: 1px solid #4c6b7d; border-radius: 13px; padding: 16px; background: #1c3c55; }
+    .vehicle-card b { display: block; font-size: 20px; margin-bottom: 6px; }
+    .vehicle-card small, .vehicle-card span { display: block; color: #b7cbd7; line-height: 1.5; }
+    .session-list { display: grid; gap: 7px; max-height: 330px; overflow-y: auto; }
+    .session { width: 100%; border: 1px solid #49687d; border-radius: 10px; background: #1c3c55; color: #e7eff2; text-align: left; padding: 10px 12px; }
+    .session.active { border-color: #52d4bb; background: #28546a; }
+    .session strong { display: block; font-size: 13px; }
+    .session small { color: #b2c7d3; }
+    .main { min-width: 0; display: flex; flex-direction: column; height: 100vh; }
+    header { padding: 22px 30px; background: white; border-bottom: 1px solid #e3e9ed; display: flex; justify-content: space-between; align-items: center; gap: 16px; }
+    h1 { font-size: 22px; margin: 0; }
+    header p { margin: 4px 0 0; color: #71818e; font-size: 13px; }
+    .header-actions { display: flex; align-items: center; gap: 10px; }
+    .fleet-open { border: 1px solid #cfe5df; color: #167565; background: #f4fbf9; border-radius: 9px; padding: 8px 12px; font-weight: 700; font-size: 12px; white-space: nowrap; }
+    .status-pill { border-radius: 99px; padding: 8px 12px; background: #e7f7f1; color: #1d7a60; font-size: 12px; font-weight: 700; white-space: nowrap; }
+    .conversation { flex: 1; overflow: auto; padding: 24px 30px; }
+    .intro { max-width: 690px; margin: 8vh auto; text-align: center; color: #556c7b; }
+    .intro .icon { display: inline-grid; place-items: center; width: 64px; height: 64px; background: #ddf6f1; color: #148f76; border-radius: 19px; font-size: 29px; }
+    .intro h2 { color: #1b3447; font-size: 25px; margin: 16px 0 8px; }
+    .intro p { line-height: 1.55; }
+    .message { max-width: 750px; margin: 0 auto 18px; display: flex; gap: 11px; align-items: flex-start; }
+    .message.user { flex-direction: row-reverse; }
+    .avatar { flex: 0 0 30px; height: 30px; border-radius: 9px; display: grid; place-items: center; background: #d9eee9; color: #147962; font-weight: 800; font-size: 13px; }
+    .user .avatar { background: #dce6f1; color: #41607e; }
+    .bubble { background: white; border: 1px solid #e0e8ed; border-radius: 4px 14px 14px 14px; padding: 14px 17px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .user .bubble { background: #dcf3ee; border-color: #cbeae3; border-radius: 14px 4px 14px 14px; }
+    .composer { padding: 17px 30px 22px; background: white; border-top: 1px solid #e3e9ed; }
+    .composer-inner { max-width: 750px; margin: auto; }
+    .quick { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 13px; }
+    .quick button { padding: 9px 13px; color: #1b7066; background: #e9f7f3; border: 1px solid #d0ebe2; border-radius: 9px; font-weight: 650; font-size: 13px; }
+    .quick button:hover { background: #d5f1e9; }
+    .input-row { display: flex; gap: 9px; }
+    input { flex: 1; min-width: 0; padding: 13px 15px; border: 1px solid #cdd9df; border-radius: 11px; outline-color: #34b69e; }
+    .send { background: #138e77; color: white; border: 0; border-radius: 11px; padding: 0 18px; font-weight: 700; }
+    .send:disabled, .quick button:disabled { opacity: .45; cursor: wait; }
+    .evidence { background: #fff; border-left: 1px solid #e3e9ed; padding: 25px 20px; overflow: auto; height: 100vh; }
+    .evidence h2 { font-size: 16px; margin: 0 0 15px; }
+    .evidence h3 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: #71818e; margin: 27px 0 10px; }
+    .hint { color: #71818e; line-height: 1.5; font-size: 13px; }
+    .diagnosis { border: 1px solid #d9e3e7; border-left: 4px solid #a5b6c1; border-radius: 10px; padding: 13px; background: #f8fafb; }
+    .diagnosis.anomaly { border-left-color: #e77755; background: #fff6f3; }
+    .diagnosis.normal { border-left-color: #39a77d; background: #f0faf5; }
+    .diagnosis.check_failed { border-left-color: #d9a341; background: #fffaf0; }
+    .diagnosis b { display: block; margin-bottom: 7px; }
+    .diagnosis p { margin: 5px 0; font-size: 13px; }
+    .source { border: 1px solid #dce5e9; border-radius: 10px; padding: 12px; margin: 9px 0; }
+    .source b { color: #235f85; font-size: 13px; }
+    .source a { display: inline-block; margin-top: 8px; color: #117e6b; font-size: 12px; font-weight: 700; }
+    .source p { margin: 8px 0 0; font-size: 12px; line-height: 1.45; color: #465c68; display: -webkit-box; -webkit-line-clamp: 6; -webkit-box-orient: vertical; overflow: hidden; }
+    .ticket { border: 1px solid #cfe8e0; border-radius: 10px; padding: 13px; background: #f0faf7; font-size: 13px; }
+    .ticket dt { color: #688175; margin-top: 9px; }
+    .ticket dd { margin: 3px 0 0; line-height: 1.4; }
+    .confirm { width: 100%; margin-top: 13px; padding: 11px; border: 0; border-radius: 9px; background: #158e76; color: #fff; font-weight: 700; }
+    .ticket-id { color: #14735d; font-weight: 800; font-size: 19px; }
+    .footer-note { color: #8aa0ad; font-size: 11px; margin-top: 25px; line-height: 1.4; }
+    .trend { border: 1px solid #dce5e9; border-radius: 10px; padding: 12px; }
+    .trend svg { width: 100%; height: 105px; }
+    .trend small { color: #71818e; font-size: 11px; }
+    .fleet-overlay { position: fixed; inset: 0; z-index: 20; background: rgba(13,37,53,.68); display: grid; place-items: center; padding: 22px; }
+    .fleet-overlay[hidden] { display: none; }
+    .fleet-panel { width: min(850px, 100%); max-height: 90vh; overflow: auto; background: white; border-radius: 18px; padding: 24px; box-shadow: 0 24px 80px #10283855; }
+    .fleet-title { display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; }
+    .fleet-title h2 { margin: 0; }
+    .fleet-title p { color: #71818e; margin: 7px 0; }
+    .close { border: 0; background: #eef3f5; border-radius: 8px; width: 34px; height: 34px; font-size: 20px; }
+    .fleet-counts { display: grid; grid-template-columns: repeat(4,1fr); gap: 10px; margin: 21px 0; }
+    .fleet-counts div { border-radius: 10px; padding: 13px; background: #f4f7f8; }
+    .fleet-counts b { display: block; font-size: 25px; }
+    .fleet-counts span { font-size: 12px; color: #607581; }
+    .fleet-table { display: grid; gap: 7px; }
+    .fleet-row { display: grid; grid-template-columns: 110px 1fr 125px 75px; align-items: center; gap: 9px; text-align: left; width: 100%; border: 1px solid #e0e8eb; background: white; border-radius: 9px; padding: 11px; color: #233b4b; }
+    .fleet-row:hover { background: #f2f9f7; }
+    .fleet-row small { color: #748895; }
+    .fleet-tag { border-radius: 99px; padding: 5px 7px; font-size: 11px; font-weight: 700; text-align: center; }
+    .fleet-tag.critical { background: #ffede8; color: #b7462d; }
+    .fleet-tag.attention { background: #fff3dc; color: #9b6d13; }
+    .fleet-tag.repeat { background: #e9edf2; color: #526979; }
+    .fleet-tag.normal { background: #e3f5ea; color: #20805b; }
+    @media (max-width: 1100px) { .shell { grid-template-columns: 250px minmax(0,1fr); } .evidence { grid-column: 1 / -1; height: auto; border-left: 0; border-top: 1px solid #e3e9ed; display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 16px; } .evidence h2 { grid-column: 1 / -1; } .evidence h3 { margin-top: 0; } }
+    @media (max-width: 680px) { .shell { display: block; } .sidebar { padding: 15px; } .brand { margin-bottom: 12px; } .side-label { margin: 12px 0 6px; } .vehicle-card { display: none; } .session-list { display: flex; max-height: none; overflow-x: auto; } .session { flex: 0 0 135px; } .main { height: 74vh; min-height: 510px; } header { padding: 16px; } h1 { font-size: 18px; } header p, .status-pill { display: none; } .conversation { padding: 17px 13px; } .composer { padding: 12px; } .quick button { font-size: 12px; } .evidence { display: block; padding: 20px 15px; } .evidence h3 { margin-top: 20px; } .fleet-panel { padding: 16px; } .fleet-counts { grid-template-columns: repeat(2,1fr); } .fleet-row { grid-template-columns: 90px 1fr 88px; } .fleet-row small { display: none; } }
+  </style>
+</head>
+<body>
+<div class="shell">
+  <aside class="sidebar">
+    <div class="brand"><div class="mark">N</div><div><strong>НейроДВС</strong><span>Цифровой механик</span></div></div>
+    <div class="side-label">Транспортное средство</div>
+    <select id="vehicle" aria-label="Выберите транспортное средство"></select>
+    <div class="vehicle-card" id="vehicle-card"></div>
+    <div class="side-label">История проверок</div>
+    <div class="session-list" id="sessions"></div>
+  </aside>
+  <main class="main">
+    <header><div><h1>Помощник механика</h1><p>От акустического результата к проверяемому действию</p></div><div class="header-actions"><button class="fleet-open" id="fleet-open">Состояние парка</button><div class="status-pill" id="status-pill">Готов к работе</div></div></header>
+    <div class="conversation" id="conversation"><div class="intro" id="intro"><div class="icon">◉</div><h2>Выберите проверку двигателя</h2><p>Получите результат диагностики, задайте вопрос по руководству и оформите заявку на дефектовку после проверки рекомендаций.</p></div></div>
+    <div class="composer"><div class="composer-inner"><div class="quick"><button id="diagnose">Получить диагностику</button><button id="ask-risk">Что проверить и чем это опасно?</button><button id="prepare">Создать заявку</button></div><form class="input-row" id="chat-form"><input id="question" placeholder="Спросите о процедуре, нормативе или риске…" autocomplete="off" aria-label="Вопрос механику"><button class="send" type="submit">Отправить</button></form></div></div>
+  </main>
+  <aside class="evidence"><h2>Данные и источники</h2><section><h3>Результат ML</h3><div id="diagnosis" class="hint">Выберите проверку и нажмите «Получить диагностику».</div></section><section><h3>История машины</h3><div id="trend" class="hint">Загрузка истории…</div></section><section><h3>Руководство</h3><div id="sources" class="hint">Найденные страницы появятся после поиска.</div></section><section><h3>Заявка ТОиР</h3><div id="ticket" class="hint">Заявка создаётся только после подтверждения механика.</div></section><p class="footer-note">Прототип использует синтетические результаты Mock ML. Вывод предварительный: окончательное решение принимает механик.</p></aside>
+</div>
+<div class="fleet-overlay" id="fleet-overlay" hidden><div class="fleet-panel"><div class="fleet-title"><div><h2>Состояние автопарка</h2><p>Последняя проверка каждого транспортного средства</p></div><button class="close" id="fleet-close" aria-label="Закрыть">×</button></div><div class="fleet-counts" id="fleet-counts"></div><div class="fleet-table" id="fleet-table"></div></div></div>
+<script>
+  const $ = id => document.getElementById(id);
+  const browserId = localStorage.getItem('mechanic-browser-id') || crypto.randomUUID();
+  localStorage.setItem('mechanic-browser-id', browserId);
+  let vehicles = [], selectedVehicle = null, selectedSession = null, busy = false;
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const formatted = s => esc(s).replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>').replace(/^---+$/gm, '');
+  const dt = s => new Date(s).toLocaleString('ru-RU', {timeZone:'Europe/Moscow',day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'});
+  function chat(role, text) {
+    $('intro')?.remove();
+    const item = document.createElement('div'); item.className = `message ${role}`;
+    item.innerHTML = `<div class="avatar">${role === 'user' ? 'М' : 'AI'}</div><div class="bubble">${role === 'user' ? esc(text) : formatted(text)}</div>`;
+    $('conversation').append(item); $('conversation').scrollTop = $('conversation').scrollHeight;
+  }
+  function setBusy(on) {
+    busy = on;
+    document.querySelectorAll('button').forEach(b => b.disabled = on);
+    $('status-pill').textContent = on ? 'Агент работает…' : 'Готов к работе';
+  }
+  function selectVehicle(id) {
+    selectedVehicle = vehicles.find(v => v.vehicle_id === id);
+    $('vehicle').value = id;
+    const displayModel = selectedVehicle.model?.startsWith(selectedVehicle.make) ? selectedVehicle.model : `${selectedVehicle.make} ${selectedVehicle.model || ''}`;
+    $('vehicle-card').innerHTML = `<b>${esc(id)}</b><span>${esc(displayModel)}</span><small>Двигатель: ${esc(selectedVehicle.engine_model)} · ${esc(selectedVehicle.garage_no)}</small>`;
+    $('sessions').innerHTML = selectedVehicle.sessions.map(s => `<button class="session" data-id="${esc(s.session_id)}"><strong>${esc(s.session_id)}</strong><small>${dt(s.checked_at)}</small></button>`).join('');
+    document.querySelectorAll('.session').forEach(b => b.onclick = () => selectSession(b.dataset.id));
+    selectSession(selectedVehicle.sessions.at(-1).session_id);
+    fetch(`/api/vehicle/${encodeURIComponent(id)}/history`).then(r => r.json()).then(data => {
+      if (selectedVehicle?.vehicle_id === id) renderTrend(data);
+    }).catch(() => $('trend').textContent = 'История временно недоступна.');
+  }
+  function renderTrend(data) {
+    const records = data.sessions.slice(-5);
+    const points = records.map((s,i) => s.anomaly_score == null ? null : `${18+i*62},${85-s.anomaly_score*69}`);
+    const circles = points.map((p,i) => p ? `<circle cx="${p.split(',')[0]}" cy="${p.split(',')[1]}" r="4.5" fill="${records[i].status==='anomaly'?'#e77755':'#32ab88'}"/>` : '').join('');
+    const labels = records.map((s,i) => `<text x="${18+i*62}" y="103" text-anchor="middle" font-size="9" fill="#758b95">${esc(s.session_id.slice(-4))}</text>`).join('');
+    const lines = points.slice(1).map((p,i) => p && points[i] ? `<line x1="${points[i].split(',')[0]}" y1="${points[i].split(',')[1]}" x2="${p.split(',')[0]}" y2="${p.split(',')[1]}" stroke="#2d9d85" stroke-width="2.5"/>` : '').join('');
+    const svg = `<svg viewBox="0 0 280 108" role="img" aria-label="Динамика оценки отклонения"><line x1="10" y1="85" x2="275" y2="85" stroke="#dce7e8"/>${lines}${circles}${labels}</svg>`;
+    const tickets = data.tickets.length ? `<small>Заявки: ${data.tickets.map(t => esc(t.ticket_id)).join(', ')}</small>` : '<small>Заявок пока нет</small>';
+    $('trend').innerHTML = `<div class="trend">${svg}<small>Оценка отклонения по последним проверкам; пропуск означает сбой записи.</small><br>${tickets}</div>`;
+  }
+  function selectSession(id) {
+    selectedSession = selectedVehicle.sessions.find(s => s.session_id === id);
+    document.querySelectorAll('.session').forEach(b => b.classList.toggle('active', b.dataset.id === id));
+    $('diagnosis').innerHTML = 'Результат этой проверки ещё не запрошен.';
+    $('diagnosis').className = 'hint'; $('sources').innerHTML = 'Страницы появятся после поиска.';
+    $('ticket').innerHTML = 'Заявка создаётся только после подтверждения механика.';
+    $('conversation').innerHTML = `<div class="intro" id="intro"><div class="icon">◉</div><h2>Проверка ${esc(id)}</h2><p>${esc(selectedVehicle.vehicle_id)} · ${esc(selectedVehicle.engine_model)} · ${dt(selectedSession.checked_at)}</p></div>`;
+  }
+  function render(data) {
+    if (data.diagnosis) {
+      const d = data.diagnosis;
+      const label = {normal:'Норма',anomaly:'Отклонение',check_failed:'Сбой записи'}[d.status];
+      $('diagnosis').className = `diagnosis ${d.status}`;
+      $('diagnosis').innerHTML = `<b>${esc(label)}${d.anomaly_title ? ' · '+esc(d.anomaly_title) : ''}</b><p>${esc(d.description)}</p><p>Отклонение: ${d.anomaly_score == null ? '—' : Math.round(d.anomaly_score*100)+'%'} · Уверенность: ${d.confidence == null ? '—' : Math.round(d.confidence*100)+'%'}</p><p>Качество записи: ${esc(d.signal_quality)} · Модель: ${esc(d.model_version)}</p>`;
+    }
+    if (data.sources?.length) $('sources').innerHTML = data.sources.map(s => `<div class="source"><b>${esc(s.manual)} · PDF-стр. ${s.pdf_page}</b><p>${esc(s.text)}</p><a href="/api/source/${encodeURIComponent(browserId)}/${encodeURIComponent(s.id)}/page" target="_blank" rel="noopener">Открыть страницу ↗</a></div>`).join('');
+    if (data.draft) {
+      const d = data.draft;
+      $('ticket').innerHTML = `<div class="ticket"><b>Черновик ${esc(d.anomaly_type)}</b><dl><dt>Машина / проверка</dt><dd>${esc(d.vehicle_id)} · ${esc(d.session_id)}</dd><dt>Заключение</dt><dd>${esc(d.conclusion)}</dd><dt>Приоритет</dt><dd>${esc(d.urgency)}</dd><dt>Работы</dt><dd>${d.operations.map(esc).join('<br>')}</dd><dt>Детали</dt><dd>${d.spare_parts.length ? d.spare_parts.map(esc).join('<br>') : 'уточнить при дефектовке'}</dd><dt>Источники</dt><dd>${d.references.map(r => `${esc(r.manual)}, PDF-стр. ${r.pdf_page}`).join('<br>')}</dd></dl><button class="confirm" id="confirm">Подтвердить и отправить в ТОиР</button></div>`;
+      $('confirm').onclick = () => send('Подтверждаю показанный состав заявки. Отправь её в ТОиР.', true);
+    }
+    if (data.ticket_id) $('ticket').innerHTML = `<div class="ticket"><b>Заявка зарегистрирована</b><p class="ticket-id">${esc(data.ticket_id)}</p><p>Машина ${esc(selectedVehicle.vehicle_id)}, проверка ${esc(selectedSession.session_id)}</p></div>`;
+  }
+  async function send(message, confirmTicket=false) {
+    if (busy || !selectedVehicle || !selectedSession || !message.trim()) return;
+    chat('user', message); setBusy(true);
+    try {
+      const response = await fetch('/api/agent', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({browser_id:browserId,vehicle_id:selectedVehicle.vehicle_id,session_id:selectedSession.session_id,message,confirm_ticket:confirmTicket})});
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || `HTTP ${response.status}`);
+      chat('assistant', data.answer); render(data);
+    } catch (e) { chat('assistant', `Не удалось выполнить запрос: ${e.message}. Попробуйте ещё раз.`); }
+    finally { setBusy(false); $('question').focus(); }
+  }
+  $('chat-form').onsubmit = e => { e.preventDefault(); const q=$('question').value; $('question').value=''; send(q); };
+  $('diagnose').onclick = () => send('Получи результат выбранной диагностики и объясни его механику.');
+  $('ask-risk').onclick = () => send('Что означает этот результат, что проверить по руководству и чем это опасно? Укажи документ и PDF-страницу.');
+  $('prepare').onclick = () => send('Подготовь черновик заявки на дефектовку по этой проверке, с работами и источниками из руководства.');
+  $('vehicle').onchange = e => selectVehicle(e.target.value);
+  $('fleet-open').onclick = async () => {
+    $('fleet-overlay').hidden = false;
+    $('fleet-table').textContent = 'Загрузка…';
+    try {
+      const data = await (await fetch('/api/fleet')).json();
+      const labels = {critical:'Срочно проверить',attention:'Требует внимания',repeat:'Повторить запись',normal:'Норма'};
+      $('fleet-counts').innerHTML = Object.entries(data.counts).map(([k,v]) => `<div><b>${v}</b><span>${labels[k]}</span></div>`).join('');
+      $('fleet-table').innerHTML = data.vehicles.map(v => `<button class="fleet-row" data-id="${esc(v.vehicle_id)}"><b>${esc(v.vehicle_id)}</b><span>${esc(v.make)} · ${esc(v.engine_model)}</span><span class="fleet-tag ${esc(v.category)}">${labels[v.category]}</span><small>${v.anomaly_score == null ? '—' : Math.round(v.anomaly_score*100)+'%'}</small></button>`).join('');
+      document.querySelectorAll('.fleet-row').forEach(b => b.onclick = () => { selectVehicle(b.dataset.id); $('fleet-overlay').hidden=true; });
+    } catch { $('fleet-table').textContent = 'Не удалось загрузить сводку.'; }
+  };
+  $('fleet-close').onclick = () => $('fleet-overlay').hidden = true;
+  $('fleet-overlay').onclick = e => { if (e.target === $('fleet-overlay')) $('fleet-overlay').hidden = true; };
+  fetch('/api/vehicles').then(r => r.json()).then(data => {
+    vehicles=data; $('vehicle').innerHTML=data.map(v => `<option value="${esc(v.vehicle_id)}">${esc(v.vehicle_id)} · ${esc(v.make)} · ${esc(v.engine_model)}</option>`).join('');
+    const preferred=data.find(v => v.vehicle_id==='Y815BM178') || data[0]; selectVehicle(preferred.vehicle_id);
+  }).catch(() => chat('assistant','Не удалось загрузить список машин. Проверьте соединение со стендом.'));
+</script>
+</body>
+</html>
