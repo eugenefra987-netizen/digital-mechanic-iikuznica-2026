@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import pickle
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,6 +28,37 @@ MANUALS = (
     Manual("zmz-5234_rk_2025.pdf", "Двигатели ЗМЗ-5234.10 со сцеплением. Руководство по ремонту", ("ЗМЗ-5234.10",)),
     Manual("zmz-40904-40905_rk_2025.pdf", "Руководство по эксплуатации, техническому обслуживанию и ремонту ЗМЗ-40904.10 и ЗМЗ-40905.10", ("ЗМЗ-40904.10", "ЗМЗ-40905.10")),
 )
+
+NORM_QUERY = re.compile(r"момент|затяж|давлен|зазор|температур|длин|размер|допуск|сколько|норм", re.IGNORECASE)
+NUMBER_WITH_UNIT = re.compile(r"\d[\d,.…±\-\s]{0,18}\s*(?:Н\s*[·•]?\s*м|кПа|МПа|мм|°\s*[СC]|кгс(?:/см[²2])?|об/мин)", re.IGNORECASE)
+TORQUE_UNIT = re.compile(r"Н\s*[·•]?\s*м|кгс\s*[·•]?\s*м", re.IGNORECASE)
+PRESSURE_UNIT = re.compile(r"кПа|МПа|кгс/см[²2]", re.IGNORECASE)
+LENGTH_UNIT = re.compile(r"мм", re.IGNORECASE)
+TEMPERATURE_UNIT = re.compile(r"°\s*[СC]", re.IGNORECASE)
+
+
+def _numeric_bonus(query: str, page_text: str) -> float:
+    """Prefer a unit and number near the component named in a normative question."""
+    if not NORM_QUERY.search(query):
+        return 0.0
+    stems = {word[:5] for word in re.findall(r"[а-яёa-z]{5,}", query.casefold())}
+    if not stems:
+        return 0.0
+    q = query.casefold()
+    expected_unit = (TORQUE_UNIT if re.search(r"момент|затяж", q) else
+                     PRESSURE_UNIT if "давлен" in q else
+                     TEMPERATURE_UNIT if "температур" in q else
+                     LENGTH_UNIT if re.search(r"зазор|длин|размер", q) else
+                     NUMBER_WITH_UNIT)
+    best = 0
+    normalized = " ".join(page_text.split()).casefold()
+    for match in NUMBER_WITH_UNIT.finditer(normalized):
+        if not expected_unit.search(match.group()):
+            continue
+        window = normalized[max(0, match.start() - 230):match.end() + 80]
+        overlap = sum(stem in window for stem in stems)
+        best = max(best, overlap)
+    return min(best * 0.06, 0.24)
 
 
 def _chunks(page: str, size: int = 1800, overlap: int = 180) -> list[str]:
@@ -110,6 +142,10 @@ class ManualIndex:
         eligible = np.array([i for i, r in enumerate(self.records) if engine in r["engines"]], dtype=np.int32)
         if len(eligible) == 0:
             return []
+        if NORM_QUERY.search(query):
+            shortlist = eligible[np.argsort(scores[eligible])[-80:]]
+            for i in shortlist:
+                scores[i] += _numeric_bonus(query, self.records[int(i)]["text"])
         ranked = eligible[np.argsort(scores[eligible])[::-1]]
         hits = []
         used = set()
