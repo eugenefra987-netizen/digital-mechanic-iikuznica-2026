@@ -1,0 +1,20 @@
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Документы заказчика и производные текстовые индексы не публикуются.
+*.pdf
+private_data/
+indexes/
+rag_index/
+*.sqlite
+*.sqlite3
+*.db
+
+# Локальные записи и логи.
+recordings/
+*.log
