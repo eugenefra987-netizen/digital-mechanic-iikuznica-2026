@@ -8,6 +8,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
+from app.workshop import ENGINE_FUELS
 
 
 COOKIE = "mechanic_session"
@@ -32,6 +33,16 @@ class NewCase(Input):
 class Identity(Input):
     status: Literal["confirmed", "discrepancy", "unknown"]
     note: str = Field(default="", max_length=2000)
+    engine_model: str | None = Field(default=None, min_length=1, max_length=120)
+
+
+class Inspection(Input):
+    status: Literal["confirmed", "skipped"]
+    items: list[str] = Field(default_factory=list, max_length=60)
+
+
+class Acoustic(Input):
+    session_id: str | None = Field(default=None, min_length=1, max_length=80)
 
 
 class Note(Input):
@@ -106,6 +117,10 @@ def install_workshop(app: FastAPI, get_store, secure_cookie: bool):
     def masters():
         return get_store().masters()
 
+    @app.get("/api/engines")
+    def engines():
+        return [{"model": model, "fuel": fuel} for model, fuel in ENGINE_FUELS.items()]
+
     @app.get("/api/vehicle/{vehicle_id}/passport")
     def passport(vehicle_id: str):
         return get_store().passport(vehicle_id)
@@ -142,6 +157,16 @@ def install_workshop(app: FastAPI, get_store, secure_cookie: bool):
     @app.post("/api/cases/{case_id}/notes", status_code=201)
     def note(case_id: str, body: Note, request: Request):
         return get_store().note(case_id, request.state.actor, **body.model_dump())
+
+    @app.post("/api/cases/{case_id}/inspection")
+    def inspection(case_id: str, body: Inspection, request: Request):
+        if any(len(item) > 1000 for item in body.items) or sum(map(len, body.items)) > 12000:
+            raise HTTPException(422, "Осмотр — не более 12 000 символов; один пункт — не более 1000")
+        return exclusive(case_id, lambda: get_store().inspection(case_id, request.state.actor, **body.model_dump()))
+
+    @app.post("/api/cases/{case_id}/acoustic")
+    def acoustic(case_id: str, body: Acoustic, request: Request):
+        return exclusive(case_id, lambda: get_store().acoustic(case_id, request.state.actor, **body.model_dump()))
 
     @app.post("/api/cases/{case_id}/stage")
     def stage(case_id: str, body: Stage, request: Request):

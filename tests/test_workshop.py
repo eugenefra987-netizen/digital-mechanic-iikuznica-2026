@@ -73,6 +73,7 @@ def test_handoff_keeps_reception_diagnosis_repair_and_completion_authorship(clie
     mechanic = login_client('nechaev')
     assert mechanic.post(f'/api/cases/{cid}/continue',json={}).status_code == 200
     assert mechanic.post(f'/api/cases/{cid}/identity',json={'status':'confirmed'}).status_code == 200
+    assert mechanic.post(f'/api/cases/{cid}/inspection',json={'status':'skipped'}).status_code == 200
     assert mechanic.post(f'/api/cases/{cid}/stage',json={'stage':'diagnostics'}).status_code == 200
     assert mechanic.post(f'/api/cases/{cid}/notes',json={'kind':'diagnostic','body':'Сохранил наблюдения при осмотре'}).status_code == 201
     assert mechanic.post('/api/auth/logout',json={}).status_code == 200
@@ -114,6 +115,7 @@ def test_identity_and_vehicle_gate_agent_before_any_paid_call(client, monkeypatc
     payload={'case_id':c['case_id'],'vehicle_id':'M333YK47','session_id':'S-0005','message':'Проверка'}
     assert client.post('/api/agent',json=payload).status_code == 409
     client.post(f"/api/cases/{c['case_id']}/identity",json={'status':'confirmed'})
+    client.post(f"/api/cases/{c['case_id']}/inspection",json={'status':'skipped'})
     assert client.post('/api/agent',json={**payload,'vehicle_id':'P456AT178'}).status_code == 409
     assert client.post('/api/agent',json={**payload,'session_id':'missing'}).status_code == 404
 
@@ -122,6 +124,7 @@ def test_agent_history_and_snapshot_are_persisted_under_authenticated_actor(clie
     c = new_case(client)
     cid = c['case_id']
     client.post(f'/api/cases/{cid}/identity',json={'status':'confirmed'})
+    client.post(f'/api/cases/{cid}/inspection',json={'status':'skipped'})
     def fake_turn(req,state):
         assert state['case_context']['current_master'] == client.actor['full_name']
         state['history'] = [{'role':'user','content':req.message},{'role':'assistant','content':'Учебный ответ'}]
@@ -164,3 +167,99 @@ def test_deactivated_master_keeps_historical_authorship(client,store):
     assert history.status_code == 200
     assert history.json()['opened_by_master']['login']=='ivanov'
     assert history.json()['events'][0]['actor_login']=='ivanov'
+
+
+def test_unknown_engine_cannot_be_confirmed_or_use_another_models_manual(client, monkeypatch):
+    c = new_case(client)
+    path = f"/api/cases/{c['case_id']}"
+    corrected = client.post(path+'/identity', json={'status':'confirmed','engine_model':'ЯМЗ-53699'}).json()
+    assert corrected['identity_status'] == 'discrepancy'
+    assert corrected['manual_supported'] is False
+    assert corrected['engine_model'] == 'ЯМЗ-53699'
+    assert client.post(path+'/identity', json={'status':'confirmed'}).status_code == 409
+    assert client.post(path+'/inspection', json={'status':'skipped'}).status_code == 409
+    for stage in ('diagnostics','repair','waiting_parts'):
+        assert client.post(path+'/stage', json={'stage':stage}).status_code == 409
+    monkeypatch.setattr(main,'_agent_turn',lambda *args: pytest.fail('unidentified engine must not call model'))
+    assert client.post('/api/agent',json={'case_id':c['case_id'],'vehicle_id':c['vehicle_id'],'message':'Покажи схему'}).status_code == 409
+
+
+def test_corrected_engine_controls_text_figure_and_prompt_and_invalidates_memory(client, store, monkeypatch):
+    c = new_case(client)
+    cid = c['case_id']
+    store.save_agent_state(cid,'S-0005',{'history':[{'role':'assistant','content':'OLD ENGINE'}], 'sources': {'S-old':{'filename':'old.pdf','pdf_page':1}}})
+    result = client.post(f'/api/cases/{cid}/identity',json={'status':'confirmed','engine_model':' змз — 40904.10 '})
+    assert result.status_code == 200, result.text
+    corrected = result.json()
+    assert corrected['engine_model'] == 'ЗМЗ-40904.10' and corrected['fuel'] == 'бензин'
+    assert corrected['identity_status'] == 'confirmed' and corrected['ml_compatible'] is False
+    assert corrected['engine_revision'] == 2
+    assert store.passport(c['vehicle_id'])['engine_model'] == c['engine_model']
+    assert store.load_agent_state(cid,'S-0005') is None
+    assert store.source(cid,'S-old')['pdf_page'] == 1  # Historical citations remain readable.
+    client.post(f'/api/cases/{cid}/inspection',json={'status':'skipped'})
+    assert client.post('/api/agent',json={'case_id':cid,'vehicle_id':c['vehicle_id'],'session_id':'S-0005','message':'Проверка'}).status_code == 409
+    observed = []
+    monkeypatch.setattr(main.MANUAL_INDEX,'search',lambda engine,*a,**kw: observed.append(('text',engine)) or [])
+    monkeypatch.setattr(main.FIGURE_INDEX,'search',lambda engine,*a,**kw: observed.append(('figure',engine)) or [])
+    def fake_turn(req,state):
+        assert 'OLD ENGINE' not in str(state)
+        assert state['fuel'] == 'бензин'
+        assert 'ЗМЗ-40904.10' in main._system(state,False)
+        main._search(state,'коленвал')
+        main._search_figures(state,'коленвал')
+        assert 'error' in main._diagnose({**state,'session_id':'S-0005'})
+        assert 'error' in main._inspect_figure({**state,'sources':{'old':{'kind':'figure','engines':['ЯМЗ-236М2']}}},'old')
+        return {'answer':'Найдено для подтверждённого двигателя','sources':[],'figures':[]}
+    monkeypatch.setattr(main,'_agent_turn',fake_turn)
+    response = client.post('/api/agent',json={'case_id':cid,'vehicle_id':c['vehicle_id'],'message':'Покажи схему'})
+    assert response.status_code == 200, response.text
+    assert observed == [('text','ЗМЗ-40904.10'),('figure','ЗМЗ-40904.10')]
+
+
+def test_inspection_skip_is_explicit_attributed_and_does_not_claim_no_damage(client, store, monkeypatch):
+    c = new_case(client)
+    path = f"/api/cases/{c['case_id']}"
+    assert client.post(path+'/inspection',json={'status':'skipped'}).status_code == 409
+    client.post(path+'/identity',json={'status':'confirmed'})
+    assert client.post(path+'/stage',json={'stage':'repair'}).status_code == 409
+    assert client.post(path+'/inspection',json={'status':'confirmed','items':[]}).status_code == 422
+    result = client.post(path+'/inspection',json={'status':'skipped','items':['not inspected']}).json()
+    assert result['inspection_status'] == 'skipped' and result['inspection_items'] == []
+    assert result['stage'] == 'diagnostics'
+    event = result['events'][-1]
+    assert event['kind'] == 'inspection' and event['actor_login'] == 'ivanov'
+    assert event['created_at'] and event['payload']['status'] == 'skipped'
+    restarted = WorkshopStore(store.path, main.VEHICLES)
+    assert restarted.case(c['case_id'])['inspection_status'] == 'skipped'
+
+
+def test_acoustic_selection_and_inspection_list_survive_handoff(client, store):
+    c = new_case(client)
+    path = f"/api/cases/{c['case_id']}"
+    client.post(path+'/identity',json={'status':'confirmed'})
+    result = client.post(path+'/inspection',json={'status':'confirmed','items':[' Не работает фара ','Повреждено крыло']}).json()
+    assert result['inspection_items'] == ['Не работает фара','Повреждено крыло']
+    assert client.post(path+'/acoustic',json={'session_id':'missing'}).status_code == 404
+    result = client.post(path+'/acoustic',json={'session_id':'S-0005'}).json()
+    assert result['acoustic_status'] == 'selected' and result['selected_ml_session'] == 'S-0005'
+    other = login_client('stepanov')
+    result = other.post(path+'/continue',json={}).json()
+    assert result['inspection_items'] == ['Не работает фара','Повреждено крыло']
+    assert result['selected_ml_session'] == 'S-0005'
+    assert next(e for e in result['events'] if e['kind']=='inspection')['actor_login'] == 'ivanov'
+    result = other.post(path+'/acoustic',json={}).json()
+    assert result['acoustic_status'] == 'skipped' and result['selected_ml_session'] is None
+
+
+def test_additive_workflow_migration_keeps_existing_case_and_authorship(client, store):
+    c = new_case(client)
+    with store.db(write=True) as db:
+        for column in ('inspection_status','inspection_items','acoustic_status','selected_ml_session','engine_revision'):
+            db.execute(f'ALTER TABLE repair_cases DROP COLUMN {column}')
+    restarted = WorkshopStore(store.path, main.VEHICLES)
+    migrated = restarted.case(c['case_id'])
+    assert migrated['case_id'] == c['case_id'] and migrated['mileage'] == c['mileage']
+    assert migrated['events'] == c['events']
+    assert migrated['inspection_status'] == 'pending' and migrated['engine_revision'] == 1
+    assert restarted.authenticate(client.cookies['mechanic_session'])['login'] == 'ivanov'

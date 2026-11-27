@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import json
+import re
 from pathlib import Path
 import secrets
 import sqlite3
@@ -25,6 +26,13 @@ STAGES = {"reception": "Приёмка", "diagnostics": "Диагностика"
           "waiting_parts": "Ожидание запчастей", "completed": "Завершено"}
 NOTE_TYPES = {"observation": "Наблюдение", "diagnostic": "Диагностика",
               "repair": "Выполненная работа", "parts_request": "Запрос запчастей", "comment": "Комментарий"}
+ENGINE_FUELS = {"ЯМЗ-236М2": "дизель", "ЯМЗ-536": "дизель", "ЗМЗ-5234.10": "бензин",
+                "ЗМЗ-40904.10": "бензин", "ЗМЗ-40905.10": "бензин"}
+
+
+def known_engine(value):
+    normalized = re.sub(r"[\s‐‑–—−-]+", "", value.upper())
+    return next((model for model in ENGINE_FUELS if re.sub(r"[\s-]+", "", model) == normalized), None)
 
 
 def now() -> str:
@@ -120,6 +128,14 @@ class WorkshopStore:
                   case_id INTEGER NOT NULL, source_id TEXT NOT NULL, payload TEXT NOT NULL,
                   PRIMARY KEY(case_id, source_id));
                 """)
+                columns = {r[1] for r in db.execute("PRAGMA table_info(repair_cases)")}
+                for name, declaration in (("inspection_status", "TEXT NOT NULL DEFAULT 'pending'"),
+                                          ("inspection_items", "TEXT NOT NULL DEFAULT '[]'"),
+                                          ("acoustic_status", "TEXT NOT NULL DEFAULT 'pending'"),
+                                          ("selected_ml_session", "TEXT"),
+                                          ("engine_revision", "INTEGER NOT NULL DEFAULT 1")):
+                    if name not in columns:
+                        db.execute(f"ALTER TABLE repair_cases ADD COLUMN {name} {declaration}")
                 if self.demo_password:
                     for login, full_name, title in DEMO_USERS:
                         if not db.execute("SELECT 1 FROM masters WHERE login=?", (login,)).fetchone():
@@ -239,6 +255,10 @@ class WorkshopStore:
         result["assigned_master"] = self._master(db, row["assigned_to"], False)
         result["closed_by_master"] = self._master(db, row["closed_by"], False) if row["closed_by"] else None
         result["stage_title"] = STAGES[row["stage"]]
+        result["inspection_items"] = json.loads(row["inspection_items"])
+        result["manual_supported"] = row["engine_model"] in ENGINE_FUELS
+        result["ml_compatible"] = (row["engine_model"] == self.vehicles[row["vehicle_id"]]["engine_model"]
+                                   and row["fuel"] == self.vehicles[row["vehicle_id"]]["fuel"])
         return result
 
     def passport(self, vehicle_id: str) -> dict:
@@ -300,15 +320,54 @@ class WorkshopStore:
                         {"previous_assignee": previous["full_name"], "assigned_to": actor["full_name"]})
         return self.case(case_id)
 
-    def identity(self, case_id, actor, status, note=""):
+    def identity(self, case_id, actor, status, note="", engine_model=None):
         if status not in ("confirmed", "discrepancy", "unknown"):
             raise HTTPException(422, "Неизвестный ответ подтверждения")
         with self.db(write=True) as db:
             row = self._case(db, case_id, writable=True)
-            db.execute("UPDATE repair_cases SET identity_status=?,identity_by=?,identity_at=? WHERE id=?",
-                       (status, actor["id"], now(), row["id"]))
+            engine = row["engine_model"]
+            fuel = row["fuel"]
+            if engine_model is not None:
+                if not engine_model.strip():
+                    raise HTTPException(422, "Укажите установленную модель двигателя")
+                engine = known_engine(engine_model.strip()) or engine_model.strip()
+                fuel = ENGINE_FUELS.get(engine, "не определено")
+                if engine not in ENGINE_FUELS:
+                    status = "discrepancy"
+            if status == "confirmed" and engine not in ENGINE_FUELS:
+                raise HTTPException(409, "Нет подходящего руководства для указанного двигателя. Продолжение ремонта заблокировано")
+            changed = (engine, fuel) != (row["engine_model"], row["fuel"])
+            db.execute("""UPDATE repair_cases SET identity_status=?,identity_by=?,identity_at=?,
+                          engine_model=?,fuel=?,engine_revision=engine_revision+?,
+                          stage=CASE WHEN ? THEN 'reception' ELSE stage END WHERE id=?""",
+                       (status, actor["id"], now(), engine, fuel, int(changed), status != "confirmed" or changed, row["id"]))
+            if changed:
+                db.execute("DELETE FROM case_agent_state WHERE case_id=?", (row["id"],))
+                db.execute("UPDATE repair_cases SET acoustic_status='pending',selected_ml_session=NULL WHERE id=?", (row["id"],))
             labels = {"confirmed": "Двигатель и топливо подтверждены", "discrepancy": "Отмечено расхождение комплектации", "unknown": "Комплектацию пока не удалось определить"}
-            self._event(db, row["id"], actor, "identity", labels[status], {"status": status, "note": note, "engine_model": row["engine_model"], "fuel": row["fuel"]})
+            self._event(db, row["id"], actor, "identity", labels[status],
+                        {"status": status, "note": note, "engine_model": engine, "fuel": fuel,
+                         "previous_engine": row["engine_model"], "manual_supported": engine in ENGINE_FUELS})
+        return self.case(case_id)
+
+    def inspection(self, case_id, actor, status, items=()):
+        if status not in ("confirmed", "skipped"):
+            raise HTTPException(422, "Неизвестный результат осмотра")
+        clean = [item.strip() for item in items if item.strip()]
+        if status == "confirmed" and not clean:
+            raise HTTPException(422, "Запишите результат осмотра или пропустите этап")
+        if status == "skipped":
+            clean = []
+        with self.db(write=True) as db:
+            row = self._case(db, case_id, writable=True)
+            if row["identity_status"] != "confirmed" or row["engine_model"] not in ENGINE_FUELS:
+                raise HTTPException(409, "Сначала определите и подтвердите двигатель")
+            db.execute("""UPDATE repair_cases SET inspection_status=?,inspection_items=?,
+                          stage=CASE WHEN stage='reception' THEN 'diagnostics' ELSE stage END WHERE id=?""",
+                       (status, json.dumps(clean, ensure_ascii=False), row["id"]))
+            self._event(db, row["id"], actor, "inspection",
+                        "Внешний осмотр пропущен" if status == "skipped" else "Результат внешнего осмотра подтверждён",
+                        {"status": status, "items": clean, "from_stage": row["stage"]})
         return self.case(case_id)
 
     def note(self, case_id, actor, kind, body, performer_id=None, helper_ids=()):
@@ -322,6 +381,25 @@ class WorkshopStore:
                         {"performer": performer, "helpers": helpers, "attribution": "reported_by_author"})
         return self.case(case_id)
 
+    def acoustic(self, case_id, actor, session_id=None):
+        with self.db(write=True) as db:
+            row = self._case(db, case_id, writable=True)
+            if row["identity_status"] != "confirmed" or row["inspection_status"] == "pending":
+                raise HTTPException(409, "Сначала подтвердите двигатель и сохраните или пропустите осмотр")
+            vehicle = self.vehicles[row["vehicle_id"]]
+            if session_id:
+                if row["engine_model"] != vehicle["engine_model"] or row["fuel"] != vehicle["fuel"]:
+                    raise HTTPException(409, "Подготовленная запись относится к прежнему двигателю")
+                if not any(s["session_id"] == session_id for s in vehicle["sessions"]):
+                    raise HTTPException(404, "Проверка не принадлежит этой машине")
+            status = "selected" if session_id else "skipped"
+            db.execute("""UPDATE repair_cases SET acoustic_status=?,selected_ml_session=?,
+                          stage=CASE WHEN stage='reception' THEN 'diagnostics' ELSE stage END WHERE id=?""",
+                       (status, session_id, row["id"]))
+            self._event(db, row["id"], actor, "acoustic", "Выбрана акустическая проверка" if session_id else "Работа без акустической проверки",
+                        {"status": status, "ml_session_id": session_id})
+        return self.case(case_id)
+
     def stage(self, case_id, actor, stage, result=""):
         if stage not in STAGES:
             raise HTTPException(422, "Неизвестный этап")
@@ -329,8 +407,10 @@ class WorkshopStore:
             raise HTTPException(422, "Опишите результат перед завершением обращения")
         with self.db(write=True) as db:
             row = self._case(db, case_id, writable=True)
-            if stage in ("diagnostics", "repair") and row["identity_status"] != "confirmed":
+            if stage in ("diagnostics", "repair", "waiting_parts") and (row["identity_status"] != "confirmed" or row["engine_model"] not in ENGINE_FUELS):
                 raise HTTPException(409, "Сначала подтвердите двигатель и топливо")
+            if stage in ("diagnostics", "repair", "waiting_parts") and row["inspection_status"] == "pending":
+                raise HTTPException(409, "Сохраните внешний осмотр или явно пропустите этап")
             db.execute("UPDATE repair_cases SET stage=?,closed_at=?,closed_by=?,result=? WHERE id=?",
                        (stage, now() if stage == "completed" else None,
                         actor["id"] if stage == "completed" else None, result.strip() or None, row["id"]))
@@ -344,8 +424,10 @@ class WorkshopStore:
             row = self._case(db, case_id, writable=True)
             if row["vehicle_id"] != vehicle_id:
                 raise HTTPException(409, "Машина не соответствует обращению")
-            if row["identity_status"] != "confirmed":
+            if row["identity_status"] != "confirmed" or row["engine_model"] not in ENGINE_FUELS:
                 raise HTTPException(409, "Подтвердите двигатель и топливо перед работой с агентом")
+            if row["inspection_status"] == "pending":
+                raise HTTPException(409, "Сохраните внешний осмотр или пропустите этап")
         return self.case(case_id)
 
     def record(self, case_id, actor, kind, body, payload=None):

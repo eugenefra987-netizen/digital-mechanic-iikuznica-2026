@@ -6,7 +6,7 @@ const dt = value => value ? new Date(value).toLocaleString('ru-RU', {timeZone:'E
 const km = value => Number(value).toLocaleString('ru-RU') + ' км';
 let currentUser = null, csrf = '', vehicles = [], masters = [], allCases = [];
 let selectedVehicle = null, activeCase = null, selectedSession = null, busy = false;
-let checkingLogin = true;
+let checkingLogin = true, engines = [], editStep = null, inspectionPreview = null;
 let searchMatches = [], searchIndex = -1, toastTimer;
 const normalize = value => String(value ?? '').toUpperCase().replace(/[АВЕКМНОРСТУХГ]/g, c => ({А:'A',В:'B',Е:'E',К:'K',М:'M',Н:'H',О:'O',Р:'P',С:'C',Т:'T',У:'Y',Х:'X',Г:'G'}[c])).replace(/[^A-ZА-ЯЁ0-9]/g, '');
 
@@ -35,20 +35,54 @@ function showLogin(clearPassword=true) {
   $('workshop-view').hidden = true; $('login-view').hidden = false;
   $('conversation').replaceChildren(); if (clearPassword) $('password').value = '';
 }
-function canChat() { return !!(activeCase && !activeCase.closed_at && activeCase.identity_status === 'confirmed' && selectedSession); }
+function workflowStep() {
+  if (!activeCase || activeCase.closed_at) return null;
+  if (activeCase.identity_status !== 'confirmed' || !activeCase.manual_supported) return 'identity';
+  if (editStep === 'identity') return 'identity';
+  if (activeCase.inspection_status === 'pending' || editStep === 'inspection') return 'inspection';
+  if (activeCase.acoustic_status === 'pending' || editStep === 'acoustic') return 'acoustic';
+  return null;
+}
+function canChat() { return !!(activeCase && !activeCase.closed_at && !workflowStep()); }
 function controls() {
   for (const id of ['diagnose','ask-risk','ask-figure','prepare','question','send']) $(id).disabled = busy || !canChat();
+  $('diagnose').disabled = busy || !canChat() || !selectedSession;
   const open = activeCase && !activeCase.closed_at;
-  for (const id of ['continue-case','add-note','case-stage','save-stage','finish-case']) $(id).disabled = busy || !open;
-  $('vehicle-search').disabled = busy;
-  $('sessions').disabled = busy;
-  $('logout').disabled = busy;
-  $('start-case').disabled = busy;
-  $('chat-status').textContent = busy ? 'Помощник работает…' :
-    !activeCase ? 'Откройте обращение для работы с помощником.' :
-    activeCase.closed_at ? 'Обращение завершено. Диалог и источники доступны в истории.' :
-    activeCase.identity_status !== 'confirmed' ? 'Подтвердите двигатель и топливо перед запросом к помощнику.' :
-    `Запросы сохраняются в ${activeCase.case_id} от имени ${currentUser.full_name}.`;
+  for (const id of ['continue-case','add-note','finish-case']) $(id).disabled = busy || !open;
+  for (const id of ['advance-stage','waiting-parts']) $(id).disabled = busy || !canChat();
+  for (const id of ['vehicle-search','sessions','logout','start-case','inspection-next','inspection-skip','use-session','skip-session']) $(id).disabled = busy;
+  if (activeCase) {
+    $('identity-summary').disabled = busy;
+    $('inspection-summary').disabled = busy || activeCase.identity_status !== 'confirmed';
+    $('acoustic-summary').disabled = busy || activeCase.identity_status !== 'confirmed' || activeCase.inspection_status === 'pending';
+  }
+  if (activeCase) $('use-session').disabled = busy || !activeCase.ml_compatible || !$('sessions').value;
+  document.querySelectorAll('[data-identity],#engine-correction button,#engine-correction input,#engine-correction select').forEach(el => el.disabled = busy);
+  $('chat-status').hidden = !busy;
+  $('chat-status').textContent = busy ? 'Помощник работает…' : '';
+}
+function renderWorkflow() {
+  const step = workflowStep();
+  $('identity').hidden = step !== 'identity';
+  $('inspection').hidden = step !== 'inspection';
+  $('ml-picker').hidden = step !== 'acoustic';
+  $('conversation').hidden = !!step;
+  $('composer').hidden = !canChat();
+  if (step === 'identity') renderIdentity();
+  if (step === 'inspection') {
+    inspectionPreview = null;
+    $('inspection-text').value = activeCase.inspection_items.join('\n');
+    $('inspection-text').hidden = false;
+    $('inspection-preview').hidden = true;
+    $('inspection-edit').hidden = true;
+    $('inspection-next').textContent = 'Проверить список';
+  }
+  $('ml-explanation').textContent = activeCase?.ml_compatible === false
+    ? 'В обращении указан другой двигатель. Подготовленные записи относятся к прежней комплектации: их нельзя использовать для нового мотора. Продолжите без акустической проверки.'
+    : 'Выберите подготовленную учебную проверку. Новая аудиозапись здесь не создаётся. Можно продолжить по руководству без результата ML.';
+  $('sessions').hidden = activeCase?.ml_compatible === false;
+  document.querySelector('label[for="sessions"]').hidden = activeCase?.ml_compatible === false;
+  controls();
 }
 function setBusy(value) { busy = value; controls(); }
 async function action(work) {
@@ -69,17 +103,17 @@ function personOptions(selected) { return masters.map(m => `<option value="${m.i
 
 async function enter(actor) {
   currentUser = actor; csrf = actor.csrf_token;
-  [vehicles, masters, allCases] = await Promise.all([api('/api/vehicles'),api('/api/masters'),api('/api/cases')]);
+  $('profile-menu').open = false; setEvidenceVisible(false);
+  [vehicles, masters, allCases, engines] = await Promise.all([api('/api/vehicles'),api('/api/masters'),api('/api/cases'),api('/api/engines')]);
   $('account-name').textContent = `${actor.full_name} · ${actor.job_title}`;
   $('assigned-to').innerHTML = personOptions(actor.id);
   $('login-view').hidden = true; $('workshop-view').hidden = false;
   $('vehicle-search').value = '';
   $('vehicle-card').hidden = true; $('passport-actions').hidden = true; $('new-case-details').hidden = true;
-  $('case-actions').hidden = true; $('identity').hidden = true; $('ml-picker').hidden = true;
+  editStep = null; $('case-actions').hidden = true; $('case-summary').hidden = true; $('identity').hidden = true; $('inspection').hidden = true; $('ml-picker').hidden = true; $('composer').hidden = true; $('conversation').hidden = false; $('stage-badge').hidden = true;
   $('case-title').textContent = 'Найдите машину в системе';
-  $('case-meta').textContent = 'Паспорт, история обслуживания и новое обращение';
   $('conversation').innerHTML = '<div class="intro"><div class="icon">◉</div><h2>Рабочее место мастера</h2><p>Найдите машину по госномеру, VIN или гаражному номеру. Незавершённое обращение можно продолжить под своим профилем.</p></div>';
-  resetEvidence(); renderCases(); controls();
+  setTransportVisible(window.innerWidth > 680); resetEvidence(); renderCases(); controls();
   const initialCase = new URLSearchParams(location.hash.slice(1)).get('case');
   if (initialCase) await openCase(initialCase);
 }
@@ -96,21 +130,20 @@ function hideSearch() { $('vehicle-results').hidden = true; $('vehicle-search').
 async function selectVehicle(id) {
   const vehicle = vehicles.find(v => v.vehicle_id === id);
   if (!vehicle) return;
-  selectedVehicle = vehicle; activeCase = null; selectedSession = null;
+  selectedVehicle = vehicle; activeCase = null; selectedSession = null; setEvidenceVisible(false);
   hideSearch(); $('vehicle-search').value = id;
   $('vehicle-card').hidden = false; $('passport-actions').hidden = false; $('new-case-details').hidden = false;
   renderPassport();
   $('mileage').value = ''; $('complaint').value = ''; $('assigned-to').value = String(currentUser.id);
   $('case-title').textContent = `${id} · ${vehicle.model}`;
-  $('case-meta').textContent = 'Откройте обращение в работе или создайте новое с текущим пробегом.';
-  $('case-actions').hidden = true; $('identity').hidden = true; $('ml-picker').hidden = true;
+  editStep = null; $('case-actions').hidden = true; $('case-summary').hidden = true; $('identity').hidden = true; $('inspection').hidden = true; $('ml-picker').hidden = true; $('composer').hidden = true; $('conversation').hidden = false; $('stage-badge').hidden = true;
   $('conversation').innerHTML = '<div class="intro"><h2>Машина найдена</h2><p>Проверьте паспорт. История обслуживания и характеристики открываются отдельно. Для нового обращения укажите текущий пробег.</p></div>';
   history.replaceState(null,'',location.pathname);
   resetEvidence(); renderCases(); controls();
 }
 function renderPassport() {
   const v = selectedVehicle;
-  $('vehicle-card').innerHTML = `<b>${esc(v.vehicle_id)}</b><span>${esc(v.model)} · ${esc(v.year)} г. (демо)</span><span class="vin">VIN ${esc(v.vin)} · демо</span><span>Двигатель: ${esc(v.engine_model)}</span><span>Топливо: ${esc(v.fuel)}</span><span>Гаражный номер: ${esc(v.garage_no)}</span><span style="margin-top:7px">Последний пробег: ${km(v.last_mileage)}</span><small class="muted">${dt(v.mileage_at)}${v.mileage_source === 'synthetic' ? ' · демо' : ''}</small>`;
+  $('vehicle-card').innerHTML = `<b>${esc(v.vehicle_id)}</b><span>${esc(v.model)} · ${esc(v.year)} г. (демо)</span><span class="vin">VIN ${esc(v.vin)} · демо</span><span>Двигатель: ${esc(activeCase?.engine_model || v.engine_model)}</span><span>Топливо: ${esc(activeCase?.fuel || v.fuel)}</span><span>Гаражный номер: ${esc(v.garage_no)}</span><span style="margin-top:7px">Последний пробег: ${km(v.last_mileage)}</span><small class="muted">${dt(v.mileage_at)}${v.mileage_source === 'synthetic' ? ' · демо' : ''}</small>`;
   $('last-mileage').textContent = `Последнее показание: ${km(v.last_mileage)}${v.mileage_source === 'synthetic' ? ' (демонстрационное)' : ''}. Введите показание при текущем приёме.`;
 }
 function caseCard(c) { return `<button class="case-card" data-case="${esc(c.case_id)}"><b>${esc(c.case_id)} · ${esc(c.vehicle_id)}</b><span>${esc(c.stage_title)} · ${km(c.mileage)}</span><small>${esc(c.assigned_master.full_name)}<br>${dt(c.created_at)}</small></button>`; }
@@ -124,9 +157,11 @@ async function openCase(id, continued=false) {
   const c = await api(`/api/cases/${encodeURIComponent(id)}${continued ? '/continue' : ''}`, continued ? {} : undefined);
   if (!selectedVehicle || selectedVehicle.vehicle_id !== c.vehicle_id) await selectVehicle(c.vehicle_id);
   activeCase = c;
-  selectedSession = selectedVehicle.sessions.find(s => s.session_id === c.last_ml_session_id) || selectedVehicle.sessions.at(-1);
+  editStep = null;
+  selectedSession = c.acoustic_status === 'selected' && c.ml_compatible ? selectedVehicle.sessions.find(s => s.session_id === c.selected_ml_session) || null : null;
   $('sessions').innerHTML = selectedVehicle.sessions.map(s => `<option value="${esc(s.session_id)}">${esc(s.session_id)} · ${dt(s.checked_at)}</option>`).join('');
-  $('sessions').value = selectedSession.session_id;
+  $('sessions').value = selectedSession?.session_id || selectedVehicle.sessions.at(-1)?.session_id || '';
+  if (window.innerWidth <= 680) setTransportVisible(false);
   history.replaceState(null,'',`${location.pathname}#case=${encodeURIComponent(c.case_id)}`);
   renderCase(); renderConversation();
   if (continued) await refreshCases();
@@ -134,17 +169,50 @@ async function openCase(id, continued=false) {
 }
 function renderCase() {
   const c = activeCase;
-  $('case-title').textContent = `${c.case_id} · ${c.vehicle_id} · ${c.stage_title}`;
-  $('case-meta').innerHTML = `Открыто ${dt(c.created_at)} · ${esc(c.opened_by_master.full_name)}<br>Ответственный: <strong>${esc(c.assigned_master.full_name)}</strong> · При приёме: ${km(c.mileage)}${c.complaint ? `<br>Жалоба: ${esc(c.complaint)}` : ''}${c.closed_at ? `<br>Завершил: ${esc(c.closed_by_master.full_name)} · ${dt(c.closed_at)}<br>Результат: ${esc(c.result)}` : ''}`;
-  $('case-actions').hidden = false; $('ml-picker').hidden = !!c.closed_at;
-  $('case-stage').value = c.stage === 'completed' ? 'reception' : c.stage;
-  $('identity').hidden = !!c.closed_at;
-  $('identity').className = `identity${c.identity_status === 'confirmed' ? ' ok' : ''}`;
-  const status = {pending:'Подтвердите комплектацию перед работой с помощником.',confirmed:'Комплектация подтверждена.',discrepancy:'Есть расхождение. Запишите наблюдения; нормативы до уточнения не применяются.',unknown:'Комплектация пока не определена. Можно сохранить наблюдения и вернуться к проверке.'}[c.identity_status];
-  $('identity').innerHTML = `<strong>${esc(c.engine_model)} · ${esc(c.fuel)}</strong> — соответствует машине?<div style="margin-top:5px">${status}</div><div class="identity-buttons"><button data-identity="confirmed">Подтверждаю</button><button data-identity="discrepancy">Есть расхождение</button><button data-identity="unknown">Не могу определить</button></div>`;
+  $('case-title').textContent = `${c.case_id} · ${c.vehicle_id}`;
+  $('stage-badge').textContent = c.stage_title;
+  $('stage-badge').hidden = false;
+  $('case-actions').hidden = false;
+  $('case-summary').hidden = false;
+  $('finish-case').hidden = !!c.closed_at;
+  $('identity-summary').textContent = c.identity_status === 'confirmed' ? '✓ Комплектация подтверждена' : '⚠ Уточнить комплектацию';
+  $('identity-summary').className = c.identity_status === 'confirmed' ? 'confirmed' : 'warning';
+  $('inspection-summary').textContent = c.inspection_status === 'confirmed' ? '✓ Внешний осмотр сохранён' : c.inspection_status === 'skipped' ? 'Внешний осмотр · пропущен' : 'Внешний осмотр · не выполнен';
+  $('acoustic-summary').textContent = c.acoustic_status === 'selected' ? `Проверка ${c.selected_ml_session} · изменить` : c.acoustic_status === 'skipped' ? 'Без акустической проверки · изменить' : 'Выбрать акустическую проверку';
+  $('inspection-summary').disabled = c.identity_status !== 'confirmed';
+  $('acoustic-summary').disabled = c.identity_status !== 'confirmed' || c.inspection_status === 'pending';
+  $('advance-stage').textContent = c.stage === 'repair' ? 'Вернуться к диагностике' : 'Перейти к ремонту';
+  renderPassport(); renderWorkflow();
+}
+function renderIdentity() {
+  const c = activeCase;
+  const correction = c.identity_status === 'discrepancy' || c.identity_status === 'unknown';
+  const warning = !c.manual_supported ? 'Для указанной модели нет подходящего руководства в предоставленных материалах. Диагностика и ремонт заблокированы. Уточните обозначение двигателя; руководство похожей модели не применяется.' : correction ? 'Уточните фактически установленную модель по обозначению на двигателе. До подтверждения поиск схем и ремонт заблокированы.' : '';
+  $('identity').innerHTML = `<span class="step-number">Шаг 1 · Проверка комплектации</span><h1>Какой двигатель установлен?</h1><p>В обращении указано: <strong>${esc(c.engine_model)} · ${esc(c.fuel)}</strong>. Сверьте обозначение с установленным двигателем: в одном руководстве могут быть разные модификации.</p>${warning ? `<div class="identity-warning" role="status">${warning}</div>` : ''}<div class="identity-buttons">${c.manual_supported ? '<button class="primary" data-identity="confirmed">Подтверждаю</button>' : ''}<button data-identity="discrepancy">Установлен другой двигатель</button><button data-identity="unknown">Не могу определить</button></div><form id="engine-correction" class="identity-correction" ${correction ? '' : 'hidden'}><label for="actual-engine">Выберите фактически установленную модель</label><select id="actual-engine" required><option value="">Выберите модель</option>${engines.map(e=>`<option value="${esc(e.model)}">${esc(e.model)} · ${esc(e.fuel)}</option>`).join('')}<option value="__other">Другой двигатель — указать вручную</option></select><div id="other-engine-wrap" hidden><label for="other-engine">Точное обозначение двигателя</label><input id="other-engine" maxlength="120" placeholder="Модель с таблички двигателя"></div><p class="muted" style="margin-top:12px">Список содержит модели, для которых предоставлены руководства. Выбор другой модели не подтверждает её заводскую совместимость с машиной.</p><button class="primary" type="submit" style="margin-top:12px">Сохранить и проверить модель</button></form>`;
   document.querySelectorAll('[data-identity]').forEach(button => button.onclick = () => action(async () => {
-    activeCase = await api(`/api/cases/${activeCase.case_id}/identity`, {status:button.dataset.identity}); renderCase(); controls();
+    activeCase = await api(`/api/cases/${c.case_id}/identity`, {status:button.dataset.identity});
+    editStep = null; renderCase(); await refreshCases();
   }));
+  const choose = $('actual-engine');
+  choose.value = engines.some(e => e.model === c.engine_model) ? c.engine_model : '__other';
+  const other = () => { $('other-engine-wrap').hidden = choose.value !== '__other'; $('other-engine').required = choose.value === '__other'; };
+  choose.onchange = other; other();
+  if (choose.value === '__other') $('other-engine').value = c.engine_model;
+  $('engine-correction').onsubmit = event => { event.preventDefault(); action(async () => {
+    const engine = choose.value === '__other' ? $('other-engine').value.trim() : choose.value;
+    if (!engine) throw new Error('Укажите установленную модель двигателя.');
+    activeCase = await api(`/api/cases/${c.case_id}/identity`, {status:'confirmed',engine_model:engine});
+    selectedSession = null; editStep = null; renderCase(); renderConversation(); await refreshCases();
+  }); };
+}
+function setTransportVisible(visible) {
+  $('transport-panel').hidden = !visible;
+  $('work-shell').classList.toggle('sidebar-collapsed', !visible);
+  $('transport-toggle').setAttribute('aria-expanded', String(visible));
+}
+function setEvidenceVisible(visible) {
+  $('evidence-panel').hidden = !visible;
+  $('evidence-toggle').setAttribute('aria-expanded', String(visible));
 }
 function sourceUrl(source, context, full=false, turn=0) {
   const params = new URLSearchParams({orientation:'upright'}); if (full) params.set('full','true'); if (turn) params.set('turn',String(turn));
@@ -162,6 +230,7 @@ function rotateFigure(delta) { if (!activeFigure) return; figureTurn = (figureTu
 function chat(role, text, author='', created='', response={}) {
   const message = document.createElement('div'); message.className = `message ${role}`;
   message.innerHTML = `<div class="message-meta">${role === 'user' ? esc(author) : `Помощник${author ? ' · запрос: '+esc(author) : ''}`} ${created ? '· '+dt(created) : ''}</div><div class="bubble">${formatted(text)}</div>`;
+  if (response.engine_model && response.engine_model !== activeCase.engine_model) { const warning = document.createElement('p'); warning.className = 'identity-warning'; warning.textContent = `Историческая запись: ответ и схемы относятся к двигателю ${response.engine_model}. К текущему двигателю ${activeCase.engine_model} они не применяются.`; message.querySelector('.bubble').prepend(warning); }
   const context = response.source_context || activeCase.case_id;
   for (const source of response.figures || []) {
     const figure = document.createElement('figure'); figure.className = 'manual-figure';
@@ -174,10 +243,10 @@ function chat(role, text, author='', created='', response={}) {
 }
 function renderConversation() {
   $('conversation').replaceChildren(); resetEvidence();
-  const events = activeCase.events.filter(e => e.payload.ml_session_id === selectedSession.session_id);
+  const events = activeCase.events;
   for (const event of events) {
     if (event.kind === 'chat_user') chat('user',event.body,event.actor_name,event.created_at);
-    if (event.kind === 'agent_reply') {chat('assistant',event.body,event.actor_name,event.created_at,event.payload.response); renderEvidence(event.payload.response);}
+    if (event.kind === 'agent_reply') {chat('assistant',event.body,event.actor_name,event.created_at,{...event.payload.response,engine_model:event.payload.engine_model || selectedVehicle.engine_model}); if (event.payload.ml_session_id === (selectedSession?.session_id || null) && (event.payload.engine_model || selectedVehicle.engine_model) === activeCase.engine_model) renderEvidence(event.payload.response);}
     if (event.kind === 'agent_error') chat('assistant','Запрос сохранён, но ответ помощника не получен. Можно повторить его.',event.actor_name,event.created_at);
   }
   if (!$('conversation').children.length) $('conversation').innerHTML = '<div class="intro"><h2>Обращение открыто</h2><p>Записывайте наблюдения и работы в журнал. После подтверждения двигателя можно получить результат проверки, найти схему или задать вопрос по руководству.</p></div>';
@@ -191,15 +260,17 @@ function renderEvidence(data) {
   }
   if (data.sources?.length) $('sources').innerHTML=data.sources.map(s=>`<div class="source"><b>${esc(s.manual)} · PDF-стр. ${s.pdf_page}</b><p>${esc(s.text)}</p><a href="${esc(sourceUrl(s,data.source_context || activeCase.case_id,true))}" target="_blank" rel="noopener">Открыть страницу ↗</a></div>`).join('');
   if (data.draft) {
+    setEvidenceVisible(true);
     const d=data.draft;
     $('ticket').innerHTML=`<div class="ticket"><b>Черновик ${esc(d.anomaly_type)}</b><dl><dt>Заключение</dt><dd>${esc(d.conclusion)}</dd><dt>Приоритет</dt><dd>${esc(d.urgency)}</dd><dt>Работы</dt><dd>${d.operations.map(esc).join('<br>')}</dd><dt>Запчасти</dt><dd>${d.spare_parts.map(esc).join('<br>') || 'Уточнить при дефектовке'}</dd><dt>Источники</dt><dd>${d.references.map(s=>`${esc(s.manual)}, PDF-стр. ${s.pdf_page}`).join('<br>')}</dd></dl><button id="confirm-ticket" class="primary">Подтвердить и отправить</button></div>`;
     $('confirm-ticket').disabled=!canChat(); $('confirm-ticket').onclick=()=>send('Подтверждаю показанный черновик. Отправь заявку в ТОиР.',true);
   }
+  if (data.diagnosis && selectedSession) $('acoustic-summary').textContent = `Проверка ${selectedSession.session_id} · ${{normal:'норма',anomaly:'отклонение',check_failed:'сбой записи'}[data.diagnosis.status]}`;
   if (data.ticket_id) $('ticket').innerHTML=`<div class="ticket"><b>Заявка зарегистрирована</b><p>${esc(data.ticket_id)}</p></div>`;
 }
 async function send(message, confirmTicket=false) {
   if (busy || !canChat() || !message.trim()) return;
-  const caseId=activeCase.case_id, session=selectedSession.session_id;
+  const caseId=activeCase.case_id, session=selectedSession?.session_id || null;
   setBusy(true); $('conversation').querySelector('.intro')?.remove();
   chat('user',message,currentUser.full_name,new Date().toISOString());
   $('conversation').scrollTop=$('conversation').scrollHeight;
@@ -209,11 +280,11 @@ async function send(message, confirmTicket=false) {
   } catch(error) {if(currentUser) toast(error.message);}
   finally {setBusy(false); $('conversation').scrollTop=$('conversation').scrollHeight;}
 }
-const eventTitles={created:'Приёмка',continued:'Продолжение работы',identity:'Проверка комплектации',stage:'Этап работы',observation:'Наблюдение',diagnostic:'Диагностика',repair:'Выполненная работа',parts_request:'Запрос запчастей',comment:'Комментарий',completed:'Завершение',chat_user:'Запрос помощнику',agent_reply:'Ответ помощника',agent_error:'Ошибка ответа помощника'};
+const eventTitles={created:'Приёмка',continued:'Продолжение работы',identity:'Проверка комплектации',inspection:'Внешний осмотр',acoustic:'Акустическая проверка',stage:'Этап работы',observation:'Наблюдение',diagnostic:'Диагностика',repair:'Выполненная работа',parts_request:'Запрос запчастей',comment:'Комментарий',completed:'Завершение',chat_user:'Запрос помощнику',agent_reply:'Ответ помощника',agent_error:'Ошибка ответа помощника'};
 function eventHtml(e) {
   const payload=e.payload, performers=payload.performer ? `<div class="muted">Исполнитель: ${esc(payload.performer.full_name)}${payload.helpers?.length ? ' · Помогали: '+payload.helpers.map(h=>esc(h.full_name)).join(', ') : ''}</div>` : '';
   const content=e.kind==='agent_reply' ? `<details><summary>Показать ответ</summary><div class="event-body">${esc(e.body)}</div></details>` : `<div class="event-body">${esc(e.body)}</div>`;
-  const detail=payload.note || payload.result || payload.complaint || '';
+  const detail=payload.items?.join('\n') || payload.note || payload.result || payload.complaint || (e.kind==='identity' ? `${payload.engine_model} · ${payload.fuel}` : e.kind==='acoustic' ? payload.ml_session_id || '' : '');
   return `<article class="event"><div class="event-time">${dt(e.created_at)}</div><h3>${eventTitles[e.kind] || esc(e.kind)}</h3><div class="muted">${e.kind === 'agent_reply' ? 'Запрос инициировал' : 'Записал'}: ${esc(e.actor_name)}${e.login_at ? ` · вход ${dt(e.login_at)}` : ''}</div>${performers}${content}${detail ? `<p class="event-body">${esc(detail)}</p>` : ''}${e.kind==='continued' ? `<div class="muted">Ответственный: ${esc(payload.assigned_to)}</div>` : ''}</article>`;
 }
 async function showCaseHistory(id) {
@@ -229,7 +300,7 @@ function wireCaseList() {
 $('login-form').onsubmit=async event=>{event.preventDefault();if(checkingLogin)return;$('login-submit').disabled=true;$('login-error').textContent='';try{const actor=await api('/api/auth/login',{login:$('login').value,password:$('password').value});$('password').value='';await enter(actor);}catch(error){$('login-error').textContent=error.message;}finally{$('login-submit').disabled=false;}};
 document.querySelectorAll('[data-login]').forEach(button=>button.onclick=()=>{$('login').value=button.dataset.login;$('password').focus();});
 $('logout').onclick=()=>action(async()=>{await api('/api/auth/logout',{});history.replaceState(null,'',location.pathname);showLogin();});
-$('my-activity').onclick=()=>action(async()=>{const rows=await api('/api/auth/activity');modal('Мои входы в систему',rows.map(e=>`<div class="auth-entry">${e.kind==='login'?'Вход':'Выход'} · ${dt(e.created_at)}</div>`).join(''));});
+$('my-activity').onclick=()=>action(async()=>{$('profile-menu').open=false;const rows=await api('/api/auth/activity');modal('Мои входы в систему',rows.map(e=>`<div class="auth-entry">${e.kind==='login'?'Вход':'Выход'} · ${dt(e.created_at)}</div>`).join(''));});
 $('vehicle-search').oninput=renderSearch;$('vehicle-search').onfocus=renderSearch;
 $('vehicle-search').onkeydown=event=>{if(event.key==='Escape'){hideSearch();return;}if(['ArrowDown','ArrowUp'].includes(event.key)){event.preventDefault();if($('vehicle-results').hidden)renderSearch();searchIndex=Math.max(0,Math.min(searchMatches.length-1,searchIndex+(event.key==='ArrowDown'?1:-1)));document.querySelectorAll('.search-result').forEach((b,i)=>b.classList.toggle('active',i===searchIndex));}if(event.key==='Enter'){event.preventDefault();const v=searchMatches[searchIndex] || (searchMatches.length===1?searchMatches[0]:null);if(v)selectVehicle(v.vehicle_id);}};
 document.addEventListener('click',event=>{if(!event.target.closest('.search'))hideSearch();});
@@ -239,17 +310,35 @@ $('all-cases').onclick=()=>action(async()=>{await refreshCases();modal('Обра
 $('intake-form').onsubmit=event=>{event.preventDefault();if(!selectedVehicle)return;action(async()=>{const c=await api('/api/cases',{vehicle_id:selectedVehicle.vehicle_id,mileage:Number($('mileage').value),complaint:$('complaint').value,assigned_to:Number($('assigned-to').value)});const passport=await api(`/api/vehicle/${encodeURIComponent(selectedVehicle.vehicle_id)}/passport`);Object.assign(selectedVehicle,passport);renderPassport();$('new-case-details').open=false;await refreshCases();await openCase(c.case_id);toast(`Создано обращение ${c.case_id}. Пробег сохранён.`);});};
 $('continue-case').onclick=()=>action(async()=>{await openCase(activeCase.case_id,true);toast('Продолжение работы записано от вашего имени.');});
 $('case-history').onclick=()=>action(()=>showCaseHistory(activeCase.case_id));
-$('save-stage').onclick=()=>action(async()=>{activeCase=await api(`/api/cases/${activeCase.case_id}/stage`,{stage:$('case-stage').value});renderCase();await refreshCases();});
+$('advance-stage').onclick=()=>action(async()=>{activeCase=await api(`/api/cases/${activeCase.case_id}/stage`,{stage:activeCase.stage==='repair'?'diagnostics':'repair'});renderCase();await refreshCases();});
+$('waiting-parts').onclick=()=>action(async()=>{activeCase=await api(`/api/cases/${activeCase.case_id}/stage`,{stage:'waiting_parts'});renderCase();await refreshCases();});
 $('add-note').onclick=()=>{$('note-author').textContent=`Автор записи: ${currentUser.full_name}. Исполнителя и помогавших коллег можно указать отдельно.`;$('note-performer').innerHTML=personOptions(currentUser.id);$('note-helpers').innerHTML=masters.map(m=>`<label><input type="checkbox" value="${m.id}"> ${esc(m.full_name)}</label>`).join('');$('note-body').value='';$('note-modal').showModal();};
 $('note-form').onsubmit=event=>{event.preventDefault();action(async()=>{activeCase=await api(`/api/cases/${activeCase.case_id}/notes`,{kind:$('note-kind').value,body:$('note-body').value,performer_id:Number($('note-performer').value),helper_ids:[...$('note-helpers').querySelectorAll('input:checked')].map(i=>Number(i.value))});$('note-modal').close();toast('Запись сохранена с автором, исполнителями и временем.');});};
 $('finish-case').onclick=()=>{$('finish-result').value='';$('finish-modal').showModal();};
 $('finish-form').onsubmit=event=>{event.preventDefault();action(async()=>{activeCase=await api(`/api/cases/${activeCase.case_id}/stage`,{stage:'completed',result:$('finish-result').value});$('finish-modal').close();renderCase();await refreshCases();toast('Обращение завершено. История сохранена.');});};
-$('sessions').onchange=()=>{selectedSession=selectedVehicle.sessions.find(s=>s.session_id===$('sessions').value);renderConversation();controls();};
+
 $('chat-form').onsubmit=event=>{event.preventDefault();const text=$('question').value;$('question').value='';send(text);};
 $('diagnose').onclick=()=>send('Получи результат выбранной диагностики и объясни его механику.');
 $('ask-risk').onclick=()=>send('Что проверить по руководству с учётом результата диагностики и наблюдений в обращении? Укажи источники и ограничения.');
 $('ask-figure').onclick=()=>{$('question').value='Покажи схему ';$('question').focus();};
 $('prepare').onclick=()=>send('Подготовь черновик заявки на дефектовку с работами и источниками из руководства.');
+$('transport-toggle').onclick=()=>setTransportVisible($('transport-panel').hidden);
+$('evidence-toggle').onclick=()=>setEvidenceVisible($('evidence-panel').hidden);
+$('evidence-close').onclick=()=>setEvidenceVisible(false);
+$('case-details').onclick=()=>{const c=activeCase;modal(`Обращение ${c.case_id}`,`<p>Транспорт: ${esc(c.vehicle_id)}</p><p>Открыто: ${dt(c.created_at)} · ${esc(c.opened_by_master.full_name)}</p><p>Ответственный: ${esc(c.assigned_master.full_name)}</p><p>Пробег при приёме: ${km(c.mileage)}</p><p>Двигатель в обращении: ${esc(c.engine_model)} · ${esc(c.fuel)}</p><p>Причина обращения: ${esc(c.complaint) || 'Не указана'}</p>${c.result?`<p>Результат: ${esc(c.result)}</p>`:''}`);};
+for (const [id,step] of [['identity-summary','identity'],['inspection-summary','inspection'],['acoustic-summary','acoustic']]) $(id).onclick=()=>{if(activeCase.closed_at){showCaseHistory(activeCase.case_id);return;}editStep=step;renderWorkflow();if(window.innerWidth<=680)setTransportVisible(false);};
+async function saveInspection(status, items=[]) {
+  activeCase=await api(`/api/cases/${activeCase.case_id}/inspection`,{status,items});editStep=null;renderCase();await refreshCases();
+}
+$('inspection-form').onsubmit=event=>{event.preventDefault();if(inspectionPreview){action(()=>saveInspection('confirmed',inspectionPreview));return;}const items=$('inspection-text').value.split('\n').map(v=>v.trim()).filter(Boolean);if(!items.length){toast('Запишите результат осмотра или нажмите «Пропустить этап».');return;}inspectionPreview=items;$('inspection-list').innerHTML=items.map(item=>`<li>${esc(item)}</li>`).join('');$('inspection-preview').hidden=false;$('inspection-text').hidden=true;$('inspection-edit').hidden=false;$('inspection-next').textContent='Подтвердить список и продолжить';};
+$('inspection-edit').onclick=()=>{inspectionPreview=null;$('inspection-preview').hidden=true;$('inspection-text').hidden=false;$('inspection-edit').hidden=true;$('inspection-next').textContent='Проверить список';};
+$('inspection-skip').onclick=()=>action(()=>saveInspection('skipped'));
+async function chooseAcoustic(session) {
+  activeCase=await api(`/api/cases/${activeCase.case_id}/acoustic`,{session_id:session});
+  selectedSession=session?selectedVehicle.sessions.find(s=>s.session_id===session):null;editStep=null;renderCase();renderConversation();
+}
+$('use-session').onclick=()=>action(()=>chooseAcoustic($('sessions').value));
+$('skip-session').onclick=()=>action(()=>chooseAcoustic(null));
 $('figure-close').onclick=()=>$('figure-viewer').close();$('figure-larger').onclick=()=>zoomFigure(.5);$('figure-smaller').onclick=()=>zoomFigure(-.5);$('figure-left').onclick=()=>rotateFigure(-90);$('figure-right').onclick=()=>rotateFigure(90);
 document.querySelectorAll('[data-close]').forEach(button=>button.onclick=()=>$(button.dataset.close).close());
 $('fleet-open').onclick=()=>action(async()=>{const data=await api('/api/fleet');const names={critical:'Срочно проверить',attention:'Требует внимания',repeat:'Повторить запись',normal:'Норма'};modal('Последние проверки автопарка',`<p class="muted">Сводка основана на подготовленных результатах Mock ML.</p>${data.vehicles.map(v=>`<button class="fleet-row" data-vehicle="${esc(v.vehicle_id)}"><span><b>${esc(v.vehicle_id)}</b> · ${esc(v.make)} · ${esc(v.engine_model)}</span><span>${names[v.category]}</span></button>`).join('')}`);$('content-body').querySelectorAll('[data-vehicle]').forEach(button=>button.onclick=()=>{$('content-modal').close();selectVehicle(button.dataset.vehicle);});});
