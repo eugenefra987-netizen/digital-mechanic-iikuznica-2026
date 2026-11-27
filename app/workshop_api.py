@@ -54,11 +54,14 @@ def install_workshop(app: FastAPI, get_store, secure_cookie: bool):
             origin = request.headers.get("origin")
             if request.method not in ("GET", "HEAD", "OPTIONS") and origin and urlsplit(origin).netloc != request.headers.get("host"):
                 return JSONResponse(status_code=403, content={"detail": "Запрос с другого сайта отклонён"})
-            if path not in ("/api/auth/login", "/api/health"):
+            if path not in ("/api/auth/login", "/api/auth/me", "/api/health"):
                 try:
                     actor = await run_in_threadpool(get_store().authenticate, request.cookies.get(COOKIE, ""))
                 except HTTPException as exc:
-                    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail}, headers={"Cache-Control": "no-store"})
+                    # A second HTTP 401 would invalidate the browser's outer
+                    # Basic Auth cache. The proxy owns 401; app authorization
+                    # failures use 403 with an explicit machine-readable code.
+                    return JSONResponse(status_code=403, content={"detail": exc.detail, "code": "MASTER_AUTH_REQUIRED"}, headers={"Cache-Control": "no-store"})
                 request.state.actor = actor
                 if request.method not in ("GET", "HEAD", "OPTIONS"):
                     if not hmac.compare_digest(request.headers.get("x-csrf-token", ""), actor["csrf_token"]):
@@ -70,13 +73,24 @@ def install_workshop(app: FastAPI, get_store, secure_cookie: bool):
 
     @app.post("/api/auth/login")
     def login(body: Login, request: Request, response: Response):
-        raw, actor = get_store().login(body.login.strip(), body.password, request.client.host if request.client else "local")
+        try:
+            raw, actor = get_store().login(body.login.strip(), body.password, request.client.host if request.client else "local")
+        except HTTPException as exc:
+            if exc.status_code == 401:
+                return JSONResponse(status_code=403, content={"detail": exc.detail, "code": "INVALID_MASTER_CREDENTIALS"})
+            raise
         response.set_cookie(COOKIE, raw, max_age=12*60*60, secure=secure_cookie, httponly=True, samesite="strict", path="/")
         return actor
 
     @app.get("/api/auth/me")
     def me(request: Request):
-        return request.state.actor
+        try:
+            actor = get_store().authenticate(request.cookies.get(COOKIE, ""))
+        except HTTPException as exc:
+            if exc.status_code == 401:
+                return {"authenticated": False}
+            raise
+        return {**actor, "authenticated": True}
 
     @app.post("/api/auth/logout")
     def logout(request: Request, response: Response):

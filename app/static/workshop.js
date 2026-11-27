@@ -15,15 +15,18 @@ function toast(text) {
   clearTimeout(toastTimer); toastTimer = setTimeout(() => $('toast').hidden = true, 5500);
 }
 async function api(path, body) {
-  const response = await fetch(path, body === undefined ? {} : {method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:JSON.stringify(body)});
-  const data = await response.json();
+  const response = await fetch(path, body === undefined ? {credentials:'same-origin'} : {method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:JSON.stringify(body)});
+  const raw = await response.text();
+  let data = null;
+  try { data = raw.trim() ? JSON.parse(raw) : null; } catch { /* Proxy errors may be plain text or empty. */ }
   if (!response.ok) {
-    if (response.status === 401 && path !== '/api/auth/login' && path !== '/api/auth/me') showLogin();
     if (response.status === 403 && currentUser) {
       showLogin();
     }
-    throw new Error(typeof data.detail === 'string' ? data.detail : 'Проверьте заполненные поля');
+    if (response.status === 401) throw new Error('Нужно повторить внешний вход на стенд. Обновите страницу и в окне браузера войдите как demo с прежним паролем стенда.');
+    throw new Error(typeof data?.detail === 'string' ? data.detail : `Сервер не выполнил запрос (HTTP ${response.status}). Повторите попытку.`);
   }
+  if (data === null) throw new Error('Сервер вернул пустой или неполный ответ. Обновите страницу и повторите попытку.');
   return data;
 }
 function showLogin(clearPassword=true) {
@@ -250,4 +253,4 @@ $('prepare').onclick=()=>send('Подготовь черновик заявки 
 $('figure-close').onclick=()=>$('figure-viewer').close();$('figure-larger').onclick=()=>zoomFigure(.5);$('figure-smaller').onclick=()=>zoomFigure(-.5);$('figure-left').onclick=()=>rotateFigure(-90);$('figure-right').onclick=()=>rotateFigure(90);
 document.querySelectorAll('[data-close]').forEach(button=>button.onclick=()=>$(button.dataset.close).close());
 $('fleet-open').onclick=()=>action(async()=>{const data=await api('/api/fleet');const names={critical:'Срочно проверить',attention:'Требует внимания',repeat:'Повторить запись',normal:'Норма'};modal('Последние проверки автопарка',`<p class="muted">Сводка основана на подготовленных результатах Mock ML.</p>${data.vehicles.map(v=>`<button class="fleet-row" data-vehicle="${esc(v.vehicle_id)}"><span><b>${esc(v.vehicle_id)}</b> · ${esc(v.make)} · ${esc(v.engine_model)}</span><span>${names[v.category]}</span></button>`).join('')}`);$('content-body').querySelectorAll('[data-vehicle]').forEach(button=>button.onclick=()=>{$('content-modal').close();selectVehicle(button.dataset.vehicle);});});
-(async()=>{try{await enter(await api('/api/auth/me'));}catch(error){showLogin(false);if(error.message !== 'Войдите под своим профилем мастера' && !error.message.startsWith('Сеанс'))$('login-error').textContent=error.message;}finally{checkingLogin=false;$('login-submit').disabled=false;$('login-submit').textContent='Войти';}})();
+(async()=>{try{const actor=await api('/api/auth/me');if(actor.authenticated===false)showLogin(false);else await enter(actor);}catch(error){showLogin(false);$('login-error').textContent=error.message;}finally{checkingLogin=false;$('login-submit').disabled=false;$('login-submit').textContent='Войти';}})();

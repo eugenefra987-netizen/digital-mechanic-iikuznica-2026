@@ -17,15 +17,27 @@ def new_case(client):
 
 def test_private_endpoints_require_master_login_and_cookie_is_not_js_readable(store):
     browser = TestClient(main.app, base_url='https://testserver')
-    assert browser.get('/api/cases').status_code == 401
-    assert browser.get('/api/vehicles').status_code == 401
-    assert browser.get('/api/source/C-000001/S1/page').status_code == 401
+    assert browser.get('/api/cases').status_code == 403
+    assert browser.get('/api/vehicles').status_code == 403
+    assert browser.get('/api/source/C-000001/S1/page').status_code == 403
     response = browser.post('/api/auth/login', json={'login':'ivanov','password':'123456'})
     cookie = response.headers['set-cookie'].lower()
     assert 'httponly' in cookie and 'secure' in cookie and 'samesite=strict' in cookie
     with store.db() as db:
         assert db.execute('SELECT password_hash FROM masters LIMIT 1').fetchone()[0] != '123456'
         assert db.execute('SELECT token_hash FROM master_sessions LIMIT 1').fetchone()[0] != browser.cookies['mechanic_session']
+
+
+def test_master_auth_does_not_invalidate_outer_browser_basic_auth(store):
+    browser = TestClient(main.app, base_url='https://testserver')
+    me = browser.get('/api/auth/me')
+    assert me.status_code == 200 and me.json() == {'authenticated':False}
+    failed = browser.post('/api/auth/login',json={'login':'nechaev','password':'wrong'})
+    assert failed.status_code == 403
+    assert failed.json()['code'] == 'INVALID_MASTER_CREDENTIALS'
+    protected = browser.get('/api/cases')
+    assert protected.status_code == 403 and protected.json()['code'] == 'MASTER_AUTH_REQUIRED'
+    assert all('www-authenticate' not in response.headers for response in (me,failed,protected))
 
 
 def test_csrf_and_changed_shared_computer_login_cannot_misattribute_a_write(client):
@@ -64,7 +76,7 @@ def test_handoff_keeps_reception_diagnosis_repair_and_completion_authorship(clie
     assert mechanic.post(f'/api/cases/{cid}/stage',json={'stage':'diagnostics'}).status_code == 200
     assert mechanic.post(f'/api/cases/{cid}/notes',json={'kind':'diagnostic','body':'Сохранил наблюдения при осмотре'}).status_code == 201
     assert mechanic.post('/api/auth/logout',json={}).status_code == 200
-    assert mechanic.get('/api/cases').status_code == 401
+    assert mechanic.get('/api/cases').status_code == 403
     next_master = login_client('stepanov')
     continued = next_master.post(f'/api/cases/{cid}/continue',json={}).json()
     assert continued['opened_by_master']['login'] == 'ivanov'
@@ -138,7 +150,7 @@ def test_history_is_append_only(client,store):
 def test_login_attempts_are_limited(store):
     browser=TestClient(main.app,base_url='https://testserver')
     for _ in range(6):
-        assert browser.post('/api/auth/login',json={'login':'ivanov','password':'wrong'}).status_code == 401
+        assert browser.post('/api/auth/login',json={'login':'ivanov','password':'wrong'}).status_code == 403
     assert browser.post('/api/auth/login',json={'login':'ivanov','password':'wrong'}).status_code == 429
 
 
@@ -146,7 +158,7 @@ def test_deactivated_master_keeps_historical_authorship(client,store):
     c=new_case(client)
     with store.db(write=True) as db:
         db.execute('UPDATE masters SET active=0 WHERE login=?',('ivanov',))
-    assert client.get('/api/cases').status_code == 401
+    assert client.get('/api/cases').status_code == 403
     colleague=login_client('nechaev')
     history=colleague.get(f"/api/cases/{c['case_id']}")
     assert history.status_code == 200

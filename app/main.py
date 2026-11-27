@@ -326,12 +326,12 @@ def _system(state: dict, confirmed: bool) -> str:
 
 @app.get("/")
 def home():
-    return FileResponse(ROOT / "app" / "static" / "index.html")
+    return FileResponse(ROOT / "app" / "static" / "index.html", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/assets/workshop.js")
 def workshop_script():
-    return FileResponse(ROOT / "app" / "static" / "workshop.js", media_type="application/javascript")
+    return FileResponse(ROOT / "app" / "static" / "workshop.js", media_type="application/javascript", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/vehicles")
