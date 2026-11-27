@@ -15,6 +15,7 @@ import threading
 from uuid import uuid4
 
 from fastapi import HTTPException
+from app.costs import create_schema as create_cost_schema
 
 
 DEMO_USERS = (
@@ -136,6 +137,7 @@ class WorkshopStore:
                                           ("engine_revision", "INTEGER NOT NULL DEFAULT 1")):
                     if name not in columns:
                         db.execute(f"ALTER TABLE repair_cases ADD COLUMN {name} {declaration}")
+                create_cost_schema(db)
                 if self.demo_password:
                     for login, full_name, title in DEMO_USERS:
                         if not db.execute("SELECT 1 FROM masters WHERE login=?", (login,)).fetchone():
@@ -442,7 +444,7 @@ class WorkshopStore:
             return json.loads(row[0]) if row else None
 
     def save_agent_state(self, case_id, ml_session_id, state):
-        excluded = {"pending_images", "shown_figures", "case_context"}
+        excluded = {"pending_images", "shown_figures", "case_context", "meter_context"}
         saved = {k: v for k, v in state.items() if k not in excluded}
         saved["history"] = saved.get("history", [])[-20:]
         with self.db(write=True) as db:

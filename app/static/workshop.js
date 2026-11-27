@@ -97,7 +97,7 @@ function resetEvidence() {
 }
 function modal(title, html) {
   $('content-title').textContent = title; $('content-body').innerHTML = html;
-  $('content-modal').showModal();
+  $('content-modal').showModal(); $('content-modal').scrollTop=0;
 }
 function personOptions(selected) { return masters.map(m => `<option value="${m.id}" ${m.id === selected ? 'selected' : ''}>${esc(m.full_name)} · ${esc(m.job_title)}</option>`).join(''); }
 
@@ -343,3 +343,44 @@ $('figure-close').onclick=()=>$('figure-viewer').close();$('figure-larger').oncl
 document.querySelectorAll('[data-close]').forEach(button=>button.onclick=()=>$(button.dataset.close).close());
 $('fleet-open').onclick=()=>action(async()=>{const data=await api('/api/fleet');const names={critical:'Срочно проверить',attention:'Требует внимания',repeat:'Повторить запись',normal:'Норма'};modal('Последние проверки автопарка',`<p class="muted">Сводка основана на подготовленных результатах Mock ML.</p>${data.vehicles.map(v=>`<button class="fleet-row" data-vehicle="${esc(v.vehicle_id)}"><span><b>${esc(v.vehicle_id)}</b> · ${esc(v.make)} · ${esc(v.engine_model)}</span><span>${names[v.category]}</span></button>`).join('')}`);$('content-body').querySelectorAll('[data-vehicle]').forEach(button=>button.onclick=()=>{$('content-modal').close();selectVehicle(button.dataset.vehicle);});});
 (async()=>{try{const actor=await api('/api/auth/me');if(actor.authenticated===false)showLogin(false);else await enter(actor);}catch(error){showLogin(false);$('login-error').textContent=error.message;}finally{checkingLogin=false;$('login-submit').disabled=false;$('login-submit').textContent='Войти';}})();
+
+const rub = nano => (nano/1e9).toLocaleString('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:4})+' ₽';
+const tokenCount = value => Number(value || 0).toLocaleString('ru-RU');
+async function showEconomics(caseId=null) {
+  const data=await api(caseId?`/api/cases/${caseId}/costs`:'/api/costs');
+  const total=data.totals;
+  const rows=data.turns.slice(-60).reverse().map(t=>`<tr><td>${dt(t.created_at)}<br>${esc(t.case_id)}</td><td>${esc(t.message)}<br><span class="muted">${esc(t.actor_name)}</span></td><td>${t.model_calls}</td><td>${t.complete?rub(t.rub_nano):t.rub_nano?'Учтено '+rub(t.rub_nano)+'<br>неполный учёт':'Не определена'}</td></tr>`).join('');
+  const detail=data.calls.slice(-200).map(c=>`<tr><td>${esc(c.case_id)} · ${c.call_index}</td><td>${esc(c.step || 'Ожидание ответа')}<br><span class="muted">${esc(c.model || c.requested_model)}</span></td><td>${c.input_tokens===null?'—':tokenCount(c.input_tokens)} / ${c.cached_tokens===null?'—':tokenCount(c.cached_tokens)} / ${c.write_30m_tokens===null?'—':tokenCount(c.write_30m_tokens+c.write_12h_tokens)}</td><td>${c.output_tokens===null?'—':tokenCount(c.output_tokens)}</td><td>${c.rub_nano===null?'Не определена':rub(c.rub_nano)}${c.pricing_note?'<br>'+esc(c.pricing_note):''}<br><span class="muted">${esc(c.status)}</span></td></tr>`).join('');
+  const path=caseId?`/api/cases/${caseId}/costs/export.csv`:'/api/costs/export.csv';
+  modal(caseId?`Экономика обращения ${caseId}`:'Экономика агента',`
+    <div class="cost-stats"><div class="cost-stat"><strong>${data.unpriced_calls&&!total.rub_nano?'Пока неизвестны':rub(total.rub_nano)}</strong><small>Расходы LLM по учтённым вызовам</small></div><div class="cost-stat"><strong>${data.assistant_requests} / ${data.model_calls}</strong><small>Запросов помощнику / вызовов модели</small></div><div class="cost-stat"><strong>${tokenCount(total.input_tokens)}</strong><small>Входных токенов, включая кэш</small></div><div class="cost-stat"><strong>${tokenCount(total.output_tokens)}</strong><small>Выходных токенов</small></div></div>
+    <p class="cost-note">Один запрос помощнику может включать несколько вызовов модели: выбор инструментов, поиск, разбор схемы и итоговый ответ. Все вызовы и повторные попытки суммируются. ${caseId?'Стоимость обращения складывается из всех таких запросов по машине.':''}</p>
+    ${data.unpriced_calls?`<div class="cost-warning">Для ${data.unpriced_calls} вызовов стоимость пока не определена. Показанная сумма включает только известные расходы; такие вызовы не считаются бесплатными.</div>`:''}
+    ${data.legacy_requests?`<div class="cost-warning">До включения счётчика было ${data.legacy_requests} ответов или ошибок. Их стоимость в сумму не включена: полной разбивки по кэшу в старых записях нет.</div>`:''}
+    <div class="cost-actions"><a href="${path}" download>Скачать разбивку CSV для Excel</a><button id="cost-refresh">Обновить</button></div>
+    <h3>Запросы помощнику</h3><div class="cost-table-wrap"><table class="cost-table"><thead><tr><th>Дата / обращение</th><th>Действие</th><th>Вызовов</th><th>Стоимость</th></tr></thead><tbody>${rows || '<tr><td colspan="4">Новых вызовов модели пока нет. Счётчик работает с '+dt(data.started_at)+'.</td></tr>'}</tbody></table></div>
+    <details style="margin-top:18px"><summary>Токены и стоимость каждого вызова модели</summary><div class="cost-table-wrap"><table class="cost-table"><thead><tr><th>Обращение / шаг</th><th>Действие модели</th><th>Вход / кэш чтение / запись</th><th>Выход</th><th>Стоимость</th></tr></thead><tbody>${detail || '<tr><td colspan="5">Вызовов пока нет.</td></tr>'}</tbody></table></div></details>
+    ${!caseId?`<section class="cost-assumptions"><h3>Сценарный расчёт на автопарк</h3><p class="cost-note">Это допущения для прогноза. Средняя цена запроса берётся из измерений, включая все внутренние вызовы и повторы. Время механика и инфраструктура задаются отдельно.</p><div class="grid-fields"><div><label for="cost-fleet">Машин в парке</label><input id="cost-fleet" type="number" min="1" value="50"></div><div><label for="cost-checks">Проверок на машину в месяц</label><input id="cost-checks" type="number" min="0" step="0.5" value="2"></div><div><label for="cost-queries">Запросов помощнику на проверку</label><input id="cost-queries" type="number" min="1" step="0.5" value="3"></div><div><label for="cost-infra">Сервер и хранение, ₽/месяц</label><input id="cost-infra" type="number" min="0" placeholder="Укажите затраты"></div><div><label for="cost-rate">Стоимость часа механика, ₽</label><input id="cost-rate" type="number" min="0" placeholder="Укажите ставку"></div><div><label for="cost-before">Время без агента, минут на проверку</label><input id="cost-before" type="number" min="0" placeholder="Замер или допущение"></div><div><label for="cost-after">Время с агентом, минут на проверку</label><input id="cost-after" type="number" min="0" placeholder="Включая проверку ответа"></div></div><div id="cost-forecast" class="cost-forecast"></div></section>`:''}
+    <p class="cost-note">Индексация руководств и поиск TF-IDF выполняются локально: платных вызовов модели и API эмбеддингов нет. Сервер, разовую настройку и труд по индексации нужно учитывать отдельно. Расчёт LLM — оценка по опубликованному тарифу, без комиссий пополнения и сверки с платёжным кабинетом.</p>
+    <details><summary>Тариф и метод расчёта</summary><p class="cost-note">${esc(data.price_card.model)} · Standard · тариф проверен ${esc(data.price_card.checked_at)}, требует перепроверки после ${esc(data.price_card.valid_until)}. За 1 млн токенов: вход $${data.price_card.input}, кэш чтение $${data.price_card.cached_input}, запись 30 минут $${data.price_card.write_30m}, запись 12 часов $${data.price_card.write_12h}, выход $${data.price_card.output}. При входе свыше 272 000 токенов применяется тариф длинного контекста. Reasoning включён в выход и повторно не начисляется.</p><p class="cost-source-list"><a href="${data.price_card.source}" target="_blank" rel="noopener">Тариф OpenAI</a> · <a href="${data.price_card.cache_source}" target="_blank" rel="noopener">Учёт кэша</a> · <a href="${data.price_card.fx_source}" target="_blank" rel="noopener">Курс ЦБ ${data.price_card.fx_date}: ${data.price_card.usd_rub} ₽/$</a>. Курс фиксирован по требованию шаблона организатора.</p></details>`);
+  $('cost-refresh').onclick=()=>action(()=>showEconomics(caseId));
+  if (!caseId) {
+    const ids=['cost-fleet','cost-checks','cost-queries','cost-infra','cost-rate','cost-before','cost-after'];
+    const forecast=()=>{
+      const values=Object.fromEntries(ids.map(id=>[id,$(id).value===''?null:Number($(id).value)]));
+      if (Object.values(values).some(v=>v!==null&&(!Number.isFinite(v)||v<0))) { $('cost-forecast').textContent='Введите неотрицательные значения.';return; }
+      const checks=(values['cost-fleet'] || 0)*(values['cost-checks'] || 0),queries=checks*(values['cost-queries'] || 0);
+      if (data.average_request_rub===null) {$('cost-forecast').textContent='Для прогноза нужен хотя бы один запрос с полным учётом стоимости.';return;}
+      const model=queries*data.average_request_rub;
+      let html=`Средняя цена запроса помощнику: <strong>${rub(data.average_request_rub*1e9)}</strong> (${data.priced_requests} замеров).<br>${checks.toLocaleString('ru-RU')} проверок и ${queries.toLocaleString('ru-RU')} запросов в месяц: <strong>LLM ${rub(model*1e9)}/месяц</strong>.`;
+      const infra=values['cost-infra'];
+      if(infra!==null)html+=`<br>С инфраструктурой: <strong>${rub((model+infra)*1e9)}/месяц</strong>.`;
+      const rate=values['cost-rate'],before=values['cost-before'],after=values['cost-after'];
+      if([infra,rate,before,after].every(v=>v!==null)) {const old=checks*before/60*rate,combined=model+infra+checks*after/60*rate;html+=`<br>Процесс без агента: ${rub(old*1e9)}; с агентом: ${rub(combined*1e9)}.<br>Разница: <strong>${rub((old-combined)*1e9)}/месяц</strong>. Реальный эффект должен подтвердить пилот.`;}
+      $('cost-forecast').innerHTML=html;
+    };
+    ids.forEach(id=>$(id).oninput=forecast);forecast();
+  }
+}
+$('case-economics').onclick=()=>action(()=>showEconomics(activeCase.case_id));
+$('agent-economics').onclick=()=>action(async()=>{$('profile-menu').open=false;await showEconomics();});

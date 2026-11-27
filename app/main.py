@@ -9,6 +9,7 @@ import re
 import sqlite3
 import subprocess
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,7 @@ from app.rag import ManualIndex
 from app.figures import FigureIndex, render_page
 from app.workshop import WorkshopStore
 from app.workshop_api import install_workshop
+from app.costs import CostMeter
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -48,7 +50,28 @@ AGENT_SESSIONS: dict[str, dict] = {}
 LOCK = threading.RLock()
 app = FastAPI(title="Цифровой механик", version="0.1")
 WORKSHOP = WorkshopStore(STATE_DB, VEHICLES, os.getenv("DEMO_LOGIN_PASSWORD", ""))
+METER = CostMeter(lambda: WORKSHOP)
 install_workshop(app, lambda: WORKSHOP, os.getenv("WORKSHOP_COOKIE_SECURE", "true").lower() == "true")
+
+
+@app.get('/api/costs')
+def agent_costs():
+    return METER.report()
+
+
+@app.get('/api/costs/export.csv')
+def agent_costs_csv():
+    return Response(METER.csv(), media_type='text/csv; charset=utf-8', headers={'Content-Disposition':'attachment; filename="agent-costs.csv"'})
+
+
+@app.get('/api/cases/{case_id}/costs')
+def case_costs(case_id: str):
+    return METER.report(case_id)
+
+
+@app.get('/api/cases/{case_id}/costs/export.csv')
+def case_costs_csv(case_id: str):
+    return Response(METER.csv(case_id), media_type='text/csv; charset=utf-8', headers={'Content-Disposition':'attachment; filename="case-costs.csv"'})
 
 
 def _db() -> sqlite3.Connection:
@@ -427,22 +450,29 @@ def _agent_turn(req: AgentRequest, state: dict | None = None):
     answer = "Не удалось завершить ответ агента. Повторите запрос."
     called_tools: list[str] = []
     with httpx.Client(timeout=75.0) as client:
-        for _ in range(6):
+        for call_index in range(1, 7):
             payload = {"model": MODEL, "instructions": _system(state, req.confirm_ticket),
                        "input": input_items, "tools": RESPONSE_TOOLS,
                        "max_output_tokens": 1800, "reasoning": {"effort": "none"}, "store": False}
+            meter_context = state.get('meter_context')
+            call_id = METER.begin(meter_context, MODEL, call_index) if meter_context else None
+            started = time.perf_counter()
             try:
                 response = client.post(f"{GATEWAY_URL}/v1/responses",
                                        headers={"Authorization": f"Bearer {GATEWAY_TOKEN}"}, json=payload)
-                response.raise_for_status()
                 result = response.json()
+                if call_id:
+                    METER.finish(call_id, result, getattr(response, 'status_code', 200), int((time.perf_counter()-started)*1000))
+                response.raise_for_status()
             except (httpx.HTTPError, ValueError) as exc:
+                if call_id:
+                    METER.finish(call_id, error='transport_error' if isinstance(exc, httpx.RequestError) else 'invalid_response', latency_ms=int((time.perf_counter()-started)*1000))
                 state["pending_images"] = {}
                 raise HTTPException(502, f"OpenAI gateway: {type(exc).__name__}") from exc
-            if result.get("status") != "completed" or not isinstance(result.get("output"), list):
+            if not isinstance(result, dict) or result.get("status") != "completed" or not isinstance(result.get("output"), list):
                 state["pending_images"] = {}
                 raise HTTPException(502, "OpenAI gateway вернул незавершённый ответ")
-            usage = result.get("usage") or {}
+            usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
             state["usage"]["input_tokens"] += usage.get("input_tokens", 0)
             state["usage"]["output_tokens"] += usage.get("output_tokens", 0)
             output_items = result["output"]
@@ -515,6 +545,7 @@ def agent(req: AgentRequest, request: Request):
         if saved:
             state.update(saved)
         state["engine_model"], state["fuel"] = case["engine_model"], case["fuel"]
+        state['meter_context'] = {'case_id':req.case_id,'actor_id':actor['id'],'turn_id':uuid4().hex,'message':req.message}
         relevant = [event for event in case["events"] if event["kind"] in
                     {"observation", "diagnostic", "repair", "parts_request", "comment", "identity", "inspection"}][-8:]
         state["case_context"] = {"case_id": req.case_id, "mileage": case["mileage"],
@@ -523,12 +554,12 @@ def agent(req: AgentRequest, request: Request):
              "complaint": case["complaint"], "current_master": actor["full_name"],
              "notes": [{"author": e["actor_name"], "date": e["created_at"], "type": e["kind"],
                          "text": e["body"][:1200], "data": e["payload"]} for e in relevant]}
-        context = {"ml_session_id": req.session_id, "engine_model": case["engine_model"]}
+        context = {"ml_session_id": req.session_id, "engine_model": case["engine_model"], 'turn_id':state['meter_context']['turn_id']}
         WORKSHOP.record(req.case_id, actor, "chat_user", req.message, context)
         try:
             result = _agent_turn(req, state)
         except HTTPException:
-            WORKSHOP.record(req.case_id, actor, "agent_error", "Не удалось получить ответ агента", {"ml_session_id": req.session_id})
+            WORKSHOP.record(req.case_id, actor, "agent_error", "Не удалось получить ответ агента", context)
             raise
         result["source_context"] = req.case_id
         result["engine_model"] = case["engine_model"]
