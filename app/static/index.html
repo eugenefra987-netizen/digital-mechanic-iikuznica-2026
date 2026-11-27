@@ -44,6 +44,19 @@
     .user .avatar { background: #dce6f1; color: #41607e; }
     .bubble { background: white; border: 1px solid #e0e8ed; border-radius: 4px 14px 14px 14px; padding: 14px 17px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
     .user .bubble { background: #dcf3ee; border-color: #cbeae3; border-radius: 14px 4px 14px 14px; }
+    .manual-figure { margin: 16px 0 0; padding: 12px; border: 1px solid #dce5e9; border-radius: 10px; white-space: normal; background: #f7fafb; }
+    .manual-figure img { display: block; width: 100%; max-height: 440px; object-fit: contain; background: white; cursor: zoom-in; }
+    .manual-figure figcaption { font-size: 12px; line-height: 1.5; margin-top: 9px; color: #465c68; }
+    .manual-figure figcaption strong { display: block; color: #235f85; font-size: 13px; }
+    .figure-zoom { margin-top: 10px; padding: 8px 12px; border: 1px solid #cfe5df; border-radius: 8px; background: white; color: #167565; font-weight: 700; }
+    .figure-error { color: #a54132; font-size: 12px; }
+    .figure-viewer { width: min(1100px, 96vw); max-width: 96vw; height: 94vh; max-height: 94vh; padding: 0; border: 0; border-radius: 12px; color: #182433; }
+    .figure-viewer::backdrop { background: #0d2535b8; }
+    .figure-toolbar { display: flex; gap: 10px; align-items: center; padding: 12px; border-bottom: 1px solid #dce5e9; background: white; }
+    .figure-toolbar h2 { flex: 1; font-size: 14px; margin: 0; }
+    .figure-toolbar button { flex: 0 0 auto; min-width: 36px; min-height: 36px; border: 1px solid #cdd9df; border-radius: 8px; background: #f4f8f9; }
+    .figure-viewport { overflow: auto; height: calc(100% - 75px); background: #e9eff2; }
+    .figure-viewport img { display: block; width: 100%; max-width: none; height: auto; margin: 0 auto; background: white; }
     .composer { padding: 17px 30px 22px; background: white; border-top: 1px solid #e3e9ed; }
     .composer-inner { max-width: 750px; margin: auto; }
     .quick { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 13px; }
@@ -113,11 +126,12 @@
   <main class="main">
     <header><div><h1>Помощник механика</h1><p>От акустического результата к проверяемому действию</p></div><div class="header-actions"><button class="fleet-open" id="fleet-open">Состояние парка</button><div class="status-pill" id="status-pill">Готов к работе</div></div></header>
     <div class="conversation" id="conversation"><div class="intro" id="intro"><div class="icon">◉</div><h2>Выберите проверку двигателя</h2><p>Получите результат диагностики, задайте вопрос по руководству и оформите заявку на дефектовку после проверки рекомендаций.</p></div></div>
-    <div class="composer"><div class="composer-inner"><div class="quick"><button id="diagnose">Получить диагностику</button><button id="ask-risk">Что проверить и чем это опасно?</button><button id="prepare">Создать заявку</button></div><form class="input-row" id="chat-form"><input id="question" placeholder="Спросите о процедуре, нормативе или риске…" autocomplete="off" aria-label="Вопрос механику"><button class="send" type="submit">Отправить</button></form></div></div>
+    <div class="composer"><div class="composer-inner"><div class="quick"><button id="diagnose">Получить диагностику</button><button id="ask-risk">Что проверить и чем это опасно?</button><button id="ask-figure">Найти схему</button><button id="prepare">Создать заявку</button></div><form class="input-row" id="chat-form"><input id="question" placeholder="Спросите о процедуре, нормативе или риске…" autocomplete="off" aria-label="Вопрос механику"><button class="send" type="submit">Отправить</button></form></div></div>
   </main>
   <aside class="evidence"><h2>Данные и источники</h2><section><h3>Результат ML</h3><div id="diagnosis" class="hint">Выберите проверку и нажмите «Получить диагностику».</div></section><section><h3>История машины</h3><div id="trend" class="hint">Загрузка истории…</div></section><section><h3>Руководство</h3><div id="sources" class="hint">Найденные страницы появятся после поиска.</div></section><section><h3>Заявка ТОиР</h3><div id="ticket" class="hint">Заявка создаётся только после подтверждения механика.</div></section><p class="footer-note">Прототип использует синтетические результаты Mock ML. Вывод предварительный: окончательное решение принимает механик.</p></aside>
 </div>
 <div class="fleet-overlay" id="fleet-overlay" hidden><div class="fleet-panel"><div class="fleet-title"><div><h2>Состояние автопарка</h2><p>Последняя проверка каждого транспортного средства</p></div><button class="close" id="fleet-close" aria-label="Закрыть">×</button></div><div class="fleet-counts" id="fleet-counts"></div><div class="fleet-table" id="fleet-table"></div></div></div>
+<dialog class="figure-viewer" id="figure-viewer" aria-labelledby="figure-title"><div class="figure-toolbar"><h2 id="figure-title">Рисунок из руководства</h2><button id="figure-smaller" aria-label="Уменьшить">−</button><span id="figure-scale" aria-live="polite">100%</span><button id="figure-larger" aria-label="Увеличить">+</button><button id="figure-close" aria-label="Закрыть схему">×</button></div><div class="figure-viewport"><img id="figure-full" alt="Оригинальная страница руководства"></div></dialog>
 <script>
   const $ = id => document.getElementById(id);
   const browserId = localStorage.getItem('mechanic-browser-id') || crypto.randomUUID();
@@ -126,15 +140,46 @@
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const formatted = s => esc(s).replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>').replace(/^---+$/gm, '');
   const dt = s => new Date(s).toLocaleString('ru-RU', {timeZone:'Europe/Moscow',day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'});
-  function chat(role, text) {
+  function sourceUrl(source, full=false) {
+    return `/api/source/${encodeURIComponent(browserId)}/${encodeURIComponent(source.id)}/page${full ? '?full=true' : ''}`;
+  }
+  let figureScale = 1;
+  function zoomFigure(delta) {
+    figureScale = Math.max(1, Math.min(3, figureScale + delta));
+    $('figure-full').style.width = `${figureScale * 100}%`;
+    $('figure-scale').textContent = `${Math.round(figureScale * 100)}%`;
+  }
+  function openFigure(source) {
+    $('figure-title').textContent = `${source.caption} · ${source.manual} · PDF-стр. ${source.pdf_page}`;
+    $('figure-full').src = sourceUrl(source, true);
+    $('figure-full').alt = `${source.caption}. Оригинальная PDF-страница ${source.pdf_page}`;
+    figureScale = 1; zoomFigure(0);
+    $('figure-viewer').showModal();
+    document.querySelector('.figure-viewport').scrollTo(0, 0);
+  }
+  function chat(role, text, figures=[]) {
     $('intro')?.remove();
     const item = document.createElement('div'); item.className = `message ${role}`;
     item.innerHTML = `<div class="avatar">${role === 'user' ? 'М' : 'AI'}</div><div class="bubble">${role === 'user' ? esc(text) : formatted(text)}</div>`;
+    for (const source of figures) {
+      const figure = document.createElement('figure'); figure.className = 'manual-figure';
+      figure.innerHTML = `<img src="${esc(sourceUrl(source))}" alt="${esc(source.caption)}" loading="lazy"><figcaption><strong>${esc(source.caption)}</strong>${esc(source.manual)} · PDF-стр. ${esc(source.pdf_page)}<br>Оригинальная страница со схемой</figcaption><button class="figure-zoom" type="button">Увеличить схему</button>`;
+      figure.querySelector('button').onclick = () => openFigure(source);
+      figure.querySelector('img').onclick = () => openFigure(source);
+      figure.querySelector('img').onerror = function () {
+        this.hidden = true;
+        const error = document.createElement('p'); error.className = 'figure-error';
+        error.textContent = 'Не удалось загрузить страницу. Повторите поиск схемы.';
+        figure.prepend(error);
+      };
+      item.querySelector('.bubble').append(figure);
+    }
     $('conversation').append(item); $('conversation').scrollTop = $('conversation').scrollHeight;
   }
   function setBusy(on) {
     busy = on;
-    document.querySelectorAll('button').forEach(b => b.disabled = on);
+    document.querySelectorAll('button:not(.figure-toolbar button)').forEach(b => b.disabled = on);
+    $('vehicle').disabled = on;
     $('status-pill').textContent = on ? 'Агент работает…' : 'Готов к работе';
   }
   function selectVehicle(id) {
@@ -189,13 +234,17 @@
       const response = await fetch('/api/agent', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({browser_id:browserId,vehicle_id:selectedVehicle.vehicle_id,session_id:selectedSession.session_id,message,confirm_ticket:confirmTicket})});
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || `HTTP ${response.status}`);
-      chat('assistant', data.answer); render(data);
+      chat('assistant', data.answer, data.figures || []); render(data);
     } catch (e) { chat('assistant', `Не удалось выполнить запрос: ${e.message}. Попробуйте ещё раз.`); }
     finally { setBusy(false); $('question').focus(); }
   }
   $('chat-form').onsubmit = e => { e.preventDefault(); const q=$('question').value; $('question').value=''; send(q); };
   $('diagnose').onclick = () => send('Получи результат выбранной диагностики и объясни его механику.');
   $('ask-risk').onclick = () => send('Что означает этот результат, что проверить по руководству и чем это опасно? Укажи документ и PDF-страницу.');
+  $('ask-figure').onclick = () => { $('question').value = 'Покажи схему '; $('question').focus(); };
+  $('figure-close').onclick = () => $('figure-viewer').close();
+  $('figure-larger').onclick = () => zoomFigure(.5);
+  $('figure-smaller').onclick = () => zoomFigure(-.5);
   $('prepare').onclick = () => send('Подготовь черновик заявки на дефектовку по этой проверке, с работами и источниками из руководства.');
   $('vehicle').onchange = e => selectVehicle(e.target.value);
   $('fleet-open').onclick = async () => {
