@@ -16,12 +16,14 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 from app.costs import create_schema as create_cost_schema
+from app.repair_control import RepairControl, create_schema as create_repair_schema, explicit_issue
 
 
 DEMO_USERS = (
     ("ivanov", "Иванов Иван Иванович", "Мастер-приёмщик"),
     ("nechaev", "Нечаев Пётр Сергеевич", "Механик"),
     ("stepanov", "Степанов Степан Степанович", "Механик"),
+    ("senior", "Сидоров Алексей Николаевич", "Старший смены"),
 )
 STAGES = {"reception": "Приёмка", "diagnostics": "Диагностика", "repair": "Ремонт",
           "waiting_parts": "Ожидание запчастей", "completed": "Завершено"}
@@ -77,6 +79,7 @@ class WorkshopStore:
         self._init_lock = threading.Lock()
         self._agent_locks: dict[str, threading.Lock] = {}
         self._dummy_hash = None
+        self.control = RepairControl(self)
 
     def initialize(self):
         with self._init_lock:
@@ -138,11 +141,13 @@ class WorkshopStore:
                     if name not in columns:
                         db.execute(f"ALTER TABLE repair_cases ADD COLUMN {name} {declaration}")
                 create_cost_schema(db)
+                create_repair_schema(db)
                 if self.demo_password:
                     for login, full_name, title in DEMO_USERS:
                         if not db.execute("SELECT 1 FROM masters WHERE login=?", (login,)).fetchone():
                             db.execute("INSERT INTO masters(login,full_name,job_title,password_hash) VALUES(?,?,?,?)",
                                        (login, full_name, title, password_hash(self.demo_password)))
+                    db.execute("UPDATE masters SET role='supervisor' WHERE login='senior' AND is_demo=1")
                 for index, vehicle in enumerate(self.vehicles.values(), 1):
                     db.execute("INSERT OR IGNORE INTO vehicle_passports VALUES(?,?)",
                                (vehicle["vehicle_id"], json.dumps(demo_profile(vehicle, index), ensure_ascii=False)))
@@ -168,7 +173,7 @@ class WorkshopStore:
 
     def masters(self) -> list[dict]:
         with self.db() as db:
-            return [dict(r) for r in db.execute("SELECT id,login,full_name,job_title,is_demo FROM masters WHERE active=1 ORDER BY id")]
+            return [dict(r) for r in db.execute("SELECT id,login,full_name,job_title,is_demo,role FROM masters WHERE active=1 ORDER BY id")]
 
     def login(self, login: str, password: str, ip: str) -> tuple[str, dict]:
         cutoff = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(timespec="seconds")
@@ -200,7 +205,7 @@ class WorkshopStore:
             raise HTTPException(401, "Войдите под своим профилем мастера")
         with self.db() as db:
             row = db.execute("""SELECT s.id AS auth_session_id,s.created_at AS login_at,
-              m.id,m.login,m.full_name,m.job_title,m.is_demo FROM master_sessions s
+              m.id,m.login,m.full_name,m.job_title,m.is_demo,m.role FROM master_sessions s
               JOIN masters m ON m.id=s.master_id WHERE s.token_hash=? AND s.revoked_at IS NULL
               AND s.expires_at>? AND m.active=1""", (hashlib.sha256(raw.encode()).hexdigest(), now())).fetchone()
         if not row:
@@ -240,7 +245,7 @@ class WorkshopStore:
 
     @staticmethod
     def _master(db, master_id, require_active=True):
-        row = db.execute("SELECT id,login,full_name,job_title FROM masters WHERE id=?" + (" AND active=1" if require_active else ""), (master_id,)).fetchone()
+        row = db.execute("SELECT id,login,full_name,job_title,role FROM masters WHERE id=?" + (" AND active=1" if require_active else ""), (master_id,)).fetchone()
         if not row:
             raise HTTPException(422, "Мастер не найден")
         return dict(row)
@@ -299,6 +304,9 @@ class WorkshopStore:
                (vehicle_id, created, created, actor["id"], assigned["id"], mileage, complaint, vehicle["engine_model"], vehicle["fuel"]))
             pk = cursor.lastrowid
             self._event(db, pk, actor, "created", "Обращение создано", {"mileage": mileage, "complaint": complaint, "assigned_to": assigned["full_name"]})
+        issue = explicit_issue(complaint)
+        if issue:
+            self.control.report(self.case_number(pk), actor, **issue)
         return self.case(self.case_number(pk))
 
     def case(self, case_id: str) -> dict:
@@ -311,6 +319,7 @@ class WorkshopStore:
             result["events"] = [{**dict(e), "payload": json.loads(e["payload"])} for e in events]
             latest = db.execute("SELECT payload FROM case_events WHERE case_id=? AND kind='chat_user' ORDER BY id DESC LIMIT 1", (row["id"],)).fetchone()
             result["last_ml_session_id"] = json.loads(latest[0]).get("ml_session_id") if latest else None
+            result["control"] = self.control.snapshot(case_id, db)
         return result
 
     def continue_case(self, case_id: str, actor) -> dict:
@@ -370,6 +379,11 @@ class WorkshopStore:
             self._event(db, row["id"], actor, "inspection",
                         "Внешний осмотр пропущен" if status == "skipped" else "Результат внешнего осмотра подтверждён",
                         {"status": status, "items": clean, "from_stage": row["stage"]})
+        for text in clean:
+            issue = explicit_issue(text)
+            if issue:
+                self.control.report(case_id, actor, **issue)
+        self.control.seed(case_id, actor)
         return self.case(case_id)
 
     def note(self, case_id, actor, kind, body, performer_id=None, helper_ids=()):
@@ -381,6 +395,9 @@ class WorkshopStore:
             helpers = [self._master(db, mid) for mid in dict.fromkeys(helper_ids) if mid != performer["id"]]
             self._event(db, row["id"], actor, kind, body.strip(),
                         {"performer": performer, "helpers": helpers, "attribution": "reported_by_author"})
+        issue = explicit_issue(body)
+        if issue:
+            self.control.report(case_id, actor, **issue)
         return self.case(case_id)
 
     def acoustic(self, case_id, actor, session_id=None):
@@ -409,6 +426,10 @@ class WorkshopStore:
             raise HTTPException(422, "Опишите результат перед завершением обращения")
         with self.db(write=True) as db:
             row = self._case(db, case_id, writable=True)
+            if stage == "completed":
+                self.control.closure_check(db, case_id)
+            if stage in ("diagnostics", "repair") and self.control.snapshot(case_id, db)["hold"]:
+                raise HTTPException(409, "Работы на паузе до разбора инцидента старшим смены")
             if stage in ("diagnostics", "repair", "waiting_parts") and (row["identity_status"] != "confirmed" or row["engine_model"] not in ENGINE_FUELS):
                 raise HTTPException(409, "Сначала подтвердите двигатель и топливо")
             if stage in ("diagnostics", "repair", "waiting_parts") and row["inspection_status"] == "pending":
@@ -444,7 +465,7 @@ class WorkshopStore:
             return json.loads(row[0]) if row else None
 
     def save_agent_state(self, case_id, ml_session_id, state):
-        excluded = {"pending_images", "shown_figures", "case_context", "meter_context"}
+        excluded = {"pending_images", "shown_figures", "shown_pages", "case_context", "meter_context", "control_actor", "control_context", "control_answer", "current_message"}
         saved = {k: v for k, v in state.items() if k not in excluded}
         saved["history"] = saved.get("history", [])[-20:]
         with self.db(write=True) as db:

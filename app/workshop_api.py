@@ -5,7 +5,7 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 from app.workshop import ENGINE_FUELS
@@ -57,6 +57,28 @@ class Stage(Input):
     result: str = Field(default="", max_length=6000)
 
 
+class WorkItem(Input):
+    title: str = Field(min_length=1, max_length=700)
+    component: str = Field(default="", max_length=200)
+    current_step: str = Field(default="", max_length=1000)
+    expected_result: str = Field(default="", max_length=1000)
+    severity: Literal["routine", "critical"] = "routine"
+
+
+class WorkAction(Input):
+    action: Literal["approve", "done", "cancel"]
+    result: str = Field(min_length=1, max_length=4000)
+
+
+class Review(Input):
+    decision: Literal["resume", "resolved", "false_report"]
+    note: str = Field(min_length=1, max_length=4000)
+
+
+class Comment(Input):
+    text: str = Field(min_length=1, max_length=4000)
+
+
 def install_workshop(app: FastAPI, get_store, secure_cookie: bool):
     @app.middleware("http")
     async def workshop_auth(request: Request, call_next):
@@ -76,7 +98,7 @@ def install_workshop(app: FastAPI, get_store, secure_cookie: bool):
                 request.state.actor = actor
                 if request.method not in ("GET", "HEAD", "OPTIONS"):
                     if not hmac.compare_digest(request.headers.get("x-csrf-token", ""), actor["csrf_token"]):
-                        return JSONResponse(status_code=403, content={"detail": "Профиль входа изменился. Обновите страницу перед продолжением"})
+                        return JSONResponse(status_code=403, content={"detail": "Профиль входа изменился. Обновите страницу перед продолжением", "code": "CSRF_INVALID"})
         response = await call_next(request)
         if path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
@@ -156,7 +178,7 @@ def install_workshop(app: FastAPI, get_store, secure_cookie: bool):
 
     @app.post("/api/cases/{case_id}/notes", status_code=201)
     def note(case_id: str, body: Note, request: Request):
-        return get_store().note(case_id, request.state.actor, **body.model_dump())
+        return exclusive(case_id, lambda: get_store().note(case_id, request.state.actor, **body.model_dump()))
 
     @app.post("/api/cases/{case_id}/inspection")
     def inspection(case_id: str, body: Inspection, request: Request):
@@ -171,3 +193,42 @@ def install_workshop(app: FastAPI, get_store, secure_cookie: bool):
     @app.post("/api/cases/{case_id}/stage")
     def stage(case_id: str, body: Stage, request: Request):
         return exclusive(case_id, lambda: get_store().stage(case_id, request.state.actor, **body.model_dump()))
+
+    @app.post("/api/cases/{case_id}/plan")
+    def propose(case_id: str, body: WorkItem, request: Request):
+        return exclusive(case_id, lambda: get_store().control.propose(case_id, request.state.actor, [body.model_dump()]))
+
+    @app.post("/api/cases/{case_id}/plan/{work_id}")
+    def work_action(case_id: str, work_id: int, body: WorkAction, request: Request):
+        return exclusive(case_id, lambda: get_store().control.update_task(case_id, request.state.actor, work_id, **body.model_dump()))
+
+    @app.post("/api/cases/{case_id}/incidents/{incident_id}/review")
+    def review_incident(case_id: str, incident_id: int, body: Review, request: Request):
+        return exclusive(case_id, lambda: get_store().control.review(case_id, request.state.actor, incident_id, **body.model_dump()))
+
+    @app.post("/api/cases/{case_id}/incidents/{incident_id}/comments")
+    def incident_comment(case_id: str, incident_id: int, body: Comment, request: Request):
+        return exclusive(case_id, lambda: get_store().control.comment(case_id, request.state.actor, incident_id, body.text))
+
+    @app.post("/api/cases/{case_id}/incidents/{incident_id}/photos")
+    async def incident_photo(case_id: str, incident_id: int, request: Request):
+        data = bytearray()
+        async for chunk in request.stream():
+            data.extend(chunk)
+            if len(data) > 5*1024*1024:
+                raise HTTPException(413, "Фото — не более 5 МБ")
+        return await run_in_threadpool(lambda: exclusive(case_id, lambda: get_store().control.save_photo(case_id, request.state.actor, incident_id, bytes(data), request.headers.get("content-type", ""))))
+
+    @app.get("/api/cases/{case_id}/photos/{photo_id}")
+    def photo(case_id: str, photo_id: str):
+        path, mime = get_store().control.photo(case_id, photo_id)
+        return FileResponse(path, media_type=mime, headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
+
+    @app.get("/api/supervisor/notices")
+    def notices(request: Request):
+        return get_store().control.notices(request.state.actor)
+
+    @app.post("/api/supervisor/notices/{notice_id}")
+    def acknowledge(notice_id: int, body: Comment, request: Request):
+        get_store().control.acknowledge(request.state.actor, notice_id, body.text)
+        return {"status": "reviewed"}

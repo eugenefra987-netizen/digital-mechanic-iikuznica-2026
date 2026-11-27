@@ -20,7 +20,7 @@ async function api(path, body) {
   let data = null;
   try { data = raw.trim() ? JSON.parse(raw) : null; } catch { /* Proxy errors may be plain text or empty. */ }
   if (!response.ok) {
-    if (response.status === 403 && currentUser) {
+    if (response.status === 403 && currentUser && ['MASTER_AUTH_REQUIRED','CSRF_INVALID'].includes(data?.code)) {
       showLogin();
     }
     if (response.status === 401) throw new Error('Нужно повторить внешний вход на стенд. Обновите страницу и в окне браузера войдите как demo с прежним паролем стенда.');
@@ -43,13 +43,14 @@ function workflowStep() {
   if (activeCase.acoustic_status === 'pending' || editStep === 'acoustic') return 'acoustic';
   return null;
 }
-function canChat() { return !!(activeCase && !activeCase.closed_at && !workflowStep()); }
+function canChat() { return !!(activeCase && !activeCase.closed_at && (!workflowStep() || activeCase.control?.hold)); }
 function controls() {
   for (const id of ['diagnose','ask-risk','ask-figure','prepare','question','send']) $(id).disabled = busy || !canChat();
   $('diagnose').disabled = busy || !canChat() || !selectedSession;
   const open = activeCase && !activeCase.closed_at;
   for (const id of ['continue-case','add-note','finish-case']) $(id).disabled = busy || !open;
   for (const id of ['advance-stage','waiting-parts']) $(id).disabled = busy || !canChat();
+  if (activeCase?.control?.hold) for (const id of ['diagnose','ask-risk','prepare','advance-stage']) $(id).disabled=true;
   for (const id of ['vehicle-search','sessions','logout','start-case','inspection-next','inspection-skip','use-session','skip-session']) $(id).disabled = busy;
   if (activeCase) {
     $('identity-summary').disabled = busy;
@@ -102,6 +103,7 @@ function modal(title, html) {
 function personOptions(selected) { return masters.map(m => `<option value="${m.id}" ${m.id === selected ? 'selected' : ''}>${esc(m.full_name)} · ${esc(m.job_title)}</option>`).join(''); }
 
 async function enter(actor) {
+  $('supervisor-inbox').hidden=actor.role!=='supervisor';
   currentUser = actor; csrf = actor.csrf_token;
   $('profile-menu').open = false; setEvidenceVisible(false);
   [vehicles, masters, allCases, engines] = await Promise.all([api('/api/vehicles'),api('/api/masters'),api('/api/cases'),api('/api/engines')]);
@@ -183,6 +185,7 @@ function renderCase() {
   $('acoustic-summary').disabled = c.identity_status !== 'confirmed' || c.inspection_status === 'pending';
   $('advance-stage').textContent = c.stage === 'repair' ? 'Вернуться к диагностике' : 'Перейти к ремонту';
   renderPassport(); renderWorkflow();
+  renderRepairStatus();
 }
 function renderIdentity() {
   const c = activeCase;
@@ -222,8 +225,8 @@ let activeFigure = null, figureContext = '', figureScale = 1, figureTurn = 0;
 function zoomFigure(delta) { figureScale = Math.max(1,Math.min(3,figureScale+delta)); $('figure-full').style.width = `${figureScale*100}%`; $('figure-scale').textContent = `${Math.round(figureScale*100)}%`; }
 function openFigure(source, context) {
   activeFigure = source; figureContext = context; figureTurn = 0; figureScale = 1; zoomFigure(0);
-  $('figure-title').textContent = `${source.caption} · ${source.manual} · PDF-стр. ${source.pdf_page}`;
-  $('figure-full').src = sourceUrl(source,context,true); $('figure-full').alt = source.caption;
+  $('figure-title').textContent = `${source.caption || 'Страница руководства'} · ${source.manual} · PDF-стр. ${source.pdf_page}`;
+  $('figure-full').src = sourceUrl(source,context,true); $('figure-full').alt = source.caption || 'Оригинальная страница руководства';
   $('figure-viewer').showModal(); document.querySelector('.figure-viewport').scrollTo(0,0);
 }
 function rotateFigure(delta) { if (!activeFigure) return; figureTurn = (figureTurn+delta+360)%360; $('figure-full').src = sourceUrl(activeFigure,figureContext,true,figureTurn); }
@@ -232,12 +235,18 @@ function chat(role, text, author='', created='', response={}) {
   message.innerHTML = `<div class="message-meta">${role === 'user' ? esc(author) : `Помощник${author ? ' · запрос: '+esc(author) : ''}`} ${created ? '· '+dt(created) : ''}</div><div class="bubble">${formatted(text)}</div>`;
   if (response.engine_model && response.engine_model !== activeCase.engine_model) { const warning = document.createElement('p'); warning.className = 'identity-warning'; warning.textContent = `Историческая запись: ответ и схемы относятся к двигателю ${response.engine_model}. К текущему двигателю ${activeCase.engine_model} они не применяются.`; message.querySelector('.bubble').prepend(warning); }
   const context = response.source_context || activeCase.case_id;
-  for (const source of response.figures || []) {
+  const shownPages = [...(response.figures || []),...(response.pages || [])].filter((s,i,a)=>a.findIndex(t=>t.id===s.id)===i);
+  for (const source of shownPages) {
     const figure = document.createElement('figure'); figure.className = 'manual-figure';
-    figure.innerHTML = `<img src="${esc(sourceUrl(source,context))}" alt="${esc(source.caption)}" loading="lazy"><figcaption><strong>${esc(source.caption)}</strong>${esc(source.manual)} · PDF-стр. ${source.pdf_page}<br>Оригинальная страница со схемой</figcaption><button class="figure-zoom" type="button">Увеличить схему</button>`;
+    figure.innerHTML = `<img src="${esc(sourceUrl(source,context))}" alt="${esc(source.caption || 'Страница руководства')}" loading="lazy"><figcaption><strong>${esc(source.caption || 'Страница руководства')}</strong>${esc(source.manual)} · PDF-стр. ${source.pdf_page}<br>Оригинальная PDF-страница</figcaption><button class="figure-zoom" type="button">Открыть на весь экран</button>`;
     figure.querySelector('img').onclick = figure.querySelector('button').onclick = () => openFigure(source,context);
     figure.querySelector('img').onerror = function () { this.hidden=true; const note=document.createElement('p'); note.className='figure-error'; note.textContent='Страница сейчас недоступна. Повторите поиск схемы.'; figure.prepend(note); };
     message.querySelector('.bubble').append(figure);
+  }
+  if (response.sources?.length) {
+    const links=document.createElement('div');links.className='page-links';
+    for(const source of response.sources){const button=document.createElement('button');button.type='button';button.textContent=`PDF-стр. ${source.pdf_page} · ${source.manual}`;button.onclick=()=>openFigure(source,context);links.append(button);}
+    message.querySelector('.bubble').append(links);
   }
   $('conversation').append(message);
 }
@@ -276,7 +285,7 @@ async function send(message, confirmTicket=false) {
   $('conversation').scrollTop=$('conversation').scrollHeight;
   try {
     const data=await api('/api/agent',{case_id:caseId,vehicle_id:activeCase.vehicle_id,session_id:session,message,confirm_ticket:confirmTicket});
-    if (currentUser && activeCase?.case_id === caseId) {chat('assistant',data.answer,currentUser.full_name,new Date().toISOString(),data); renderEvidence(data); activeCase=await api(`/api/cases/${caseId}`);}
+    if (currentUser && activeCase?.case_id === caseId) {chat('assistant',data.answer,currentUser.full_name,new Date().toISOString(),data); renderEvidence(data); activeCase=await api(`/api/cases/${caseId}`);renderCase();}
   } catch(error) {if(currentUser) toast(error.message);}
   finally {setBusy(false); $('conversation').scrollTop=$('conversation').scrollHeight;}
 }
@@ -313,8 +322,8 @@ $('case-history').onclick=()=>action(()=>showCaseHistory(activeCase.case_id));
 $('advance-stage').onclick=()=>action(async()=>{activeCase=await api(`/api/cases/${activeCase.case_id}/stage`,{stage:activeCase.stage==='repair'?'diagnostics':'repair'});renderCase();await refreshCases();});
 $('waiting-parts').onclick=()=>action(async()=>{activeCase=await api(`/api/cases/${activeCase.case_id}/stage`,{stage:'waiting_parts'});renderCase();await refreshCases();});
 $('add-note').onclick=()=>{$('note-author').textContent=`Автор записи: ${currentUser.full_name}. Исполнителя и помогавших коллег можно указать отдельно.`;$('note-performer').innerHTML=personOptions(currentUser.id);$('note-helpers').innerHTML=masters.map(m=>`<label><input type="checkbox" value="${m.id}"> ${esc(m.full_name)}</label>`).join('');$('note-body').value='';$('note-modal').showModal();};
-$('note-form').onsubmit=event=>{event.preventDefault();action(async()=>{activeCase=await api(`/api/cases/${activeCase.case_id}/notes`,{kind:$('note-kind').value,body:$('note-body').value,performer_id:Number($('note-performer').value),helper_ids:[...$('note-helpers').querySelectorAll('input:checked')].map(i=>Number(i.value))});$('note-modal').close();toast('Запись сохранена с автором, исполнителями и временем.');});};
-$('finish-case').onclick=()=>{$('finish-result').value='';$('finish-modal').showModal();};
+$('note-form').onsubmit=event=>{event.preventDefault();action(async()=>{activeCase=await api(`/api/cases/${activeCase.case_id}/notes`,{kind:$('note-kind').value,body:$('note-body').value,performer_id:Number($('note-performer').value),helper_ids:[...$('note-helpers').querySelectorAll('input:checked')].map(i=>Number(i.value))});$('note-modal').close();renderCase();toast('Запись сохранена с автором, исполнителями и временем.');});};
+$('finish-case').onclick=()=>{if(activeCase.control?.closure_blockers?.length){toast('Сначала завершите работы и разберите инциденты.');showRepairPlan();return;}$('finish-result').value='';$('finish-modal').showModal();};
 $('finish-form').onsubmit=event=>{event.preventDefault();action(async()=>{activeCase=await api(`/api/cases/${activeCase.case_id}/stage`,{stage:'completed',result:$('finish-result').value});$('finish-modal').close();renderCase();await refreshCases();toast('Обращение завершено. История сохранена.');});};
 
 $('chat-form').onsubmit=event=>{event.preventDefault();const text=$('question').value;$('question').value='';send(text);};
@@ -384,3 +393,38 @@ async function showEconomics(caseId=null) {
 }
 $('case-economics').onclick=()=>action(()=>showEconomics(activeCase.case_id));
 $('agent-economics').onclick=()=>action(async()=>{$('profile-menu').open=false;await showEconomics();});
+
+const workStatuses={proposed:'Ожидает согласования',active:'В работе',review:'Нужна проверка старшего',done:'Выполнено',cancelled:'Исключено с обоснованием'};
+const incidentStatuses={open:'Работы на паузе',resume:'Продолжение разрешено',resolved:'Разбор завершён',false_report:'Сообщение опровергнуто'};
+function renderRepairStatus(){
+  const c=activeCase?.control;
+  $('repair-plan').textContent=`План и инциденты${c?.closure_blockers.length ? ' · '+c.closure_blockers.length : ''}`;
+  $('repair-hold').hidden=!c?.hold;
+  $('repair-hold').replaceChildren();
+  if(c?.hold){const text=document.createElement('span');text.textContent='Работы приостановлены. Требуется разбор старшим смены.';const button=document.createElement('button');button.textContent='Открыть инциденты';button.onclick=showRepairPlan;$('repair-hold').append(text,button);}
+  $('question').placeholder=c?.hold?'Уточнение обстоятельств инцидента…':'Вопрос, схема или наблюдение по машине…';
+}
+async function refreshRepair(){activeCase=await api(`/api/cases/${activeCase.case_id}`);renderCase();await refreshCases();}
+async function showRepairPlan(){
+  if(!activeCase)return;
+  await refreshRepair();
+  const c=activeCase, control=c.control, open=!c.closed_at, senior=currentUser.role==='supervisor';
+  const tasks=control.tasks.map(t=>`<article class="control-card ${t.severity==='critical'?'critical':''}"><div class="control-title"><h3>№${t.id} · ${esc(t.title)}</h3><span>${esc(workStatuses[t.status])}</span></div>${t.component?`<p>Узел: ${esc(t.component)}</p>`:''}${t.current_step?`<p>Текущий шаг: ${esc(t.current_step)}</p>`:''}${t.expected_result?`<p>Ожидаемый результат: ${esc(t.expected_result)}</p>`:''}${t.result?`<p>Записано: ${esc(t.result)}</p>`:''}<p class="muted">${t.severity==='critical'?'Критический дефект · результат проверяет старший смены. ':''}${esc(t.author)} · ${dt(t.updated_at)}</p>${open&&!['done','cancelled'].includes(t.status)?`<textarea id="work-result-${t.id}" maxlength="4000" aria-label="Комментарий к работе ${t.id}" placeholder="Результат проверки, выполненная работа или обоснование решения"></textarea><div class="row-actions">${t.status==='proposed'?`<button class="primary" data-work="${t.id}" data-action="approve">Согласовать и начать</button>`:`<button class="primary" data-work="${t.id}" data-action="done">${t.severity==='critical'?(senior?'Подтвердить устранение':'Передать результат старшему'):'Записать выполнение'}</button>`}${t.severity!=='critical'||senior?`<button data-work="${t.id}" data-action="cancel">Исключить с обоснованием</button>`:''}</div>`:''}</article>`).join('');
+  const incidents=control.incidents.map(i=>`<article class="control-card critical"><div class="control-title"><h3>Инцидент №${i.id} · ${esc(i.title)}</h3><span>${esc(incidentStatuses[i.status])}</span></div><p>${i.kind==='found_defect'?'Сообщение об обнаруженном дефекте. Причинение повреждения механиком не утверждается.':'Сообщение требует проверки обстоятельств человеком. Вина не установлена.'}</p><blockquote>${esc(i.quote)}</blockquote><p class="muted">Сообщил: ${esc(i.author)} · ${dt(i.created_at)}</p>${i.resolution?`<p>Решение старшего: ${esc(i.resolution)}</p>`:''}<details open><summary>Комментарии и фотографии</summary>${c.events.filter(e=>e.payload.incident_id===i.id&&e.kind==='incident_comment').map(e=>`<p>${esc(e.body)}<br><span class="muted">${esc(e.actor_name)} · ${dt(e.created_at)}</span></p>`).join('') || '<p class="muted">Комментариев пока нет.</p>'}<div class="incident-photos">${i.photos.map(p=>`<a href="/api/cases/${esc(c.case_id)}/photos/${esc(p.id)}" target="_blank" rel="noopener"><img src="/api/cases/${esc(c.case_id)}/photos/${esc(p.id)}" alt="Фото инцидента ${i.id}" loading="lazy"></a>`).join('')}</div></details>${open?`<textarea id="incident-note-${i.id}" maxlength="4000" aria-label="Обстоятельства инцидента ${i.id}" placeholder="Какой узел? Что произошло и после какого действия? Что проверено?"></textarea><div class="row-actions"><button data-comment="${i.id}">Сохранить комментарий</button>${senior&&i.status==='open'?`<button data-review="${i.id}" data-decision="resume">Разрешить продолжение</button><button data-review="${i.id}" data-decision="resolved">Завершить разбор</button><button data-review="${i.id}" data-decision="false_report">Опровергнуть сообщение</button>`:''}</div><label>Фото до 5 МБ (JPG, PNG, WebP)<input type="file" data-photo="${i.id}" accept="image/jpeg,image/png,image/webp"></label>`:''}</article>`).join('');
+  modal(`План и инциденты · ${c.case_id}`,`<p>${control.hold?'Работы на паузе до решения старшего смены.':control.can_complete?'Блокирующих пунктов нет.':'Для завершения обращения закройте или обоснованно исключите пункты плана.'}</p><p class="muted">Предложение агента сначала согласуется человеком. Критический дефект остаётся блокирующим после снятия паузы, пока старший не подтвердит проверку результата. Закрытие обращения не является допуском транспорта на линию.</p><h2>Инциденты</h2>${incidents||'<p class="muted">Зарегистрированных инцидентов нет.</p>'}<h2>План работ</h2>${tasks||'<p class="muted">План пока не составлен. Опишите проблему помощнику или добавьте цель проверки.</p>'}${open?'<details><summary>Добавить пункт плана</summary><form id="add-work-form"><label for="work-title">Цель</label><input id="work-title" required maxlength="700" style="width:100%"><label for="work-component">Узел</label><input id="work-component" maxlength="200" style="width:100%"><label for="work-step">Текущий шаг</label><textarea id="work-step" maxlength="1000"></textarea><label for="work-expected">Ожидаемый результат</label><textarea id="work-expected" maxlength="1000"></textarea><label><input type="checkbox" id="work-critical"> Критический дефект</label><button class="primary">Добавить для согласования</button></form></details>':''}`);
+  document.querySelectorAll('[data-work]').forEach(b=>b.onclick=()=>action(async()=>{const result=$(`work-result-${b.dataset.work}`).value.trim();if(!result)throw new Error('Запишите комментарий или результат проверки.');await api(`/api/cases/${c.case_id}/plan/${b.dataset.work}`,{action:b.dataset.action,result});await showRepairPlan();}));
+  document.querySelectorAll('[data-comment]').forEach(b=>b.onclick=()=>action(async()=>{const text=$(`incident-note-${b.dataset.comment}`).value.trim();if(!text)throw new Error('Добавьте комментарий.');await api(`/api/cases/${c.case_id}/incidents/${b.dataset.comment}/comments`,{text});await showRepairPlan();}));
+  document.querySelectorAll('[data-review]').forEach(b=>b.onclick=()=>action(async()=>{const note=$(`incident-note-${b.dataset.review}`).value.trim();if(!note)throw new Error('Старший смены должен записать обстоятельства проверки и обоснование решения.');await api(`/api/cases/${c.case_id}/incidents/${b.dataset.review}/review`,{decision:b.dataset.decision,note});await showRepairPlan();}));
+  document.querySelectorAll('[data-photo]').forEach(input=>input.onchange=()=>action(async()=>{const file=input.files[0];if(!file)return;if(file.size>5*1024*1024)throw new Error('Фото должно быть до 5 МБ.');const r=await fetch(`/api/cases/${c.case_id}/incidents/${input.dataset.photo}/photos`,{method:'POST',credentials:'same-origin',headers:{'Content-Type':file.type,'X-CSRF-Token':csrf},body:file});if(!r.ok){const d=await r.json();throw new Error(d.detail||'Не удалось добавить фото');}await showRepairPlan();}));
+  if($('add-work-form'))$('add-work-form').onsubmit=e=>{e.preventDefault();action(async()=>{await api(`/api/cases/${c.case_id}/plan`,{title:$('work-title').value,component:$('work-component').value,current_step:$('work-step').value,expected_result:$('work-expected').value,severity:$('work-critical').checked?'critical':'routine'});await showRepairPlan();});};
+}
+$('repair-plan').onclick=()=>action(showRepairPlan);
+async function showSupervisorInbox(){
+  const notices=await api('/api/supervisor/notices');
+  modal('Журнал старшего смены',`<p>Уведомления внутри стенда. Сообщения о событиях и возможном использовании вне ремонта требуют проверки человеком.</p>${notices.map(n=>`<article class="control-card ${n.kind==='safety'?'critical':''}"><h3>${esc(n.case_id)} · ${n.kind==='safety'?'Безопасность':'Повторные запросы вне ремонта'}</h3><p>${esc(n.body)}</p><p class="muted">${dt(n.created_at)} · ${n.reviewed_at?'Рассмотрено '+dt(n.reviewed_at):'Ожидает рассмотрения'}</p>${n.review?`<p>${esc(n.review)}</p>`:''}<button data-notice-case="${esc(n.case_id)}">Открыть обращение</button>${!n.reviewed_at&&n.kind!=='safety'?`<textarea id="notice-${n.id}" maxlength="4000" placeholder="Результат проверки обстоятельств" aria-label="Результат проверки уведомления ${n.id}"></textarea><button data-ack="${n.id}">Записать рассмотрение</button>`:''}</article>`).join('')||'<p>Уведомлений пока нет.</p>'}`);
+  document.querySelectorAll('[data-notice-case]').forEach(b=>b.onclick=()=>action(async()=>{await openCase(b.dataset.noticeCase);await showRepairPlan();}));
+  document.querySelectorAll('[data-ack]').forEach(b=>b.onclick=()=>action(async()=>{const text=$(`notice-${b.dataset.ack}`).value.trim();if(!text)throw new Error('Запишите результат проверки.');await api(`/api/supervisor/notices/${b.dataset.ack}`,{text});await showSupervisorInbox();}));
+}
+$('supervisor-inbox').onclick=()=>action(async()=>{$('profile-menu').open=false;await showSupervisorInbox();});
+setInterval(async()=>{if(currentUser?.role==='supervisor'&&!document.hidden){try{const rows=await api('/api/supervisor/notices');if(currentUser?.role==='supervisor')$('supervisor-inbox').textContent=`Журнал старшего смены · ${rows.filter(n=>!n.reviewed_at).length}`;}catch{/* Next refresh or user action will retry. */}}},30000);
+Object.assign(eventTitles,{plan_initialized:'План работ',plan_proposed:'Предложение в план',plan_updated:'Изменение плана',incident_opened:'Открыт инцидент',incident_reviewed:'Разбор инцидента',incident_comment:'Комментарий к инциденту',incident_photo:'Фото инцидента',supervisor_notice:'Уведомление старшему',notice_reviewed:'Рассмотрение уведомления',offtopic:'Запрос вне ремонта',planned_observation:'Наблюдение по плану'});

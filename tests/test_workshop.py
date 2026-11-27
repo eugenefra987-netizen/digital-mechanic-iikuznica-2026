@@ -56,7 +56,7 @@ def test_csrf_and_changed_shared_computer_login_cannot_misattribute_a_write(clie
 
 def test_actor_cannot_be_spoofed_but_helpers_can_be_reported(client, store):
     c = new_case(client)
-    second, third = store.masters()[1:]
+    second, third = [m for m in store.masters() if m['login'] in ('nechaev', 'stepanov')]
     path = f"/api/cases/{c['case_id']}/notes"
     assert client.post(path,json={'kind':'repair','body':'Work','actor_id':second['id']}).status_code == 422
     response = client.post(path,json={'kind':'repair','body':'Учебная работа','performer_id':second['id'],'helper_ids':[third['id']]})
@@ -83,6 +83,9 @@ def test_handoff_keeps_reception_diagnosis_repair_and_completion_authorship(clie
     assert continued['opened_by_master']['login'] == 'ivanov'
     assert continued['assigned_master']['login'] == 'stepanov'
     assert next_master.post(f'/api/cases/{cid}/notes',json={'kind':'repair','body':'Выполнил учебную работу'}).status_code == 201
+    work_id = next_master.get(f'/api/cases/{cid}').json()['control']['tasks'][0]['id']
+    assert next_master.post(f'/api/cases/{cid}/plan/{work_id}',json={'action':'approve','result':'Учебный план согласован'}).status_code == 200
+    assert next_master.post(f'/api/cases/{cid}/plan/{work_id}',json={'action':'done','result':'Учебная проверка выполнена'}).status_code == 200
     result = next_master.post(f'/api/cases/{cid}/stage',json={'stage':'completed','result':'Учебный ремонт и проверка завершены'})
     assert result.status_code == 200
     case = result.json()
@@ -227,7 +230,7 @@ def test_inspection_skip_is_explicit_attributed_and_does_not_claim_no_damage(cli
     result = client.post(path+'/inspection',json={'status':'skipped','items':['not inspected']}).json()
     assert result['inspection_status'] == 'skipped' and result['inspection_items'] == []
     assert result['stage'] == 'diagnostics'
-    event = result['events'][-1]
+    event = next(e for e in result['events'] if e['kind']=='inspection')
     assert event['kind'] == 'inspection' and event['actor_login'] == 'ivanov'
     assert event['created_at'] and event['payload']['status'] == 'skipped'
     restarted = WorkshopStore(store.path, main.VEHICLES)
