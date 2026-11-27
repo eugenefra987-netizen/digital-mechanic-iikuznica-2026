@@ -6,6 +6,7 @@ const dt = value => value ? new Date(value).toLocaleString('ru-RU', {timeZone:'E
 const km = value => Number(value).toLocaleString('ru-RU') + ' км';
 let currentUser = null, csrf = '', vehicles = [], masters = [], allCases = [];
 let selectedVehicle = null, activeCase = null, selectedSession = null, busy = false;
+let checkingLogin = true;
 let searchMatches = [], searchIndex = -1, toastTimer;
 const normalize = value => String(value ?? '').toUpperCase().replace(/[АВЕКМНОРСТУХГ]/g, c => ({А:'A',В:'B',Е:'E',К:'K',М:'M',Н:'H',О:'O',Р:'P',С:'C',Т:'T',У:'Y',Х:'X',Г:'G'}[c])).replace(/[^A-ZА-ЯЁ0-9]/g, '');
 
@@ -17,7 +18,7 @@ async function api(path, body) {
   const response = await fetch(path, body === undefined ? {} : {method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:JSON.stringify(body)});
   const data = await response.json();
   if (!response.ok) {
-    if (response.status === 401 && path !== '/api/auth/login') showLogin();
+    if (response.status === 401 && path !== '/api/auth/login' && path !== '/api/auth/me') showLogin();
     if (response.status === 403 && currentUser) {
       showLogin();
     }
@@ -25,11 +26,11 @@ async function api(path, body) {
   }
   return data;
 }
-function showLogin() {
+function showLogin(clearPassword=true) {
   currentUser = null; csrf = ''; activeCase = null; selectedVehicle = null; selectedSession = null;
   document.querySelectorAll('dialog[open]').forEach(dialog => dialog.close());
   $('workshop-view').hidden = true; $('login-view').hidden = false;
-  $('conversation').replaceChildren(); $('password').value = '';
+  $('conversation').replaceChildren(); if (clearPassword) $('password').value = '';
 }
 function canChat() { return !!(activeCase && !activeCase.closed_at && activeCase.identity_status === 'confirmed' && selectedSession); }
 function controls() {
@@ -222,7 +223,7 @@ function wireCaseList() {
   $('content-body').querySelectorAll('[data-history]').forEach(button=>button.onclick=()=>action(async()=>{$('content-modal').close();await showCaseHistory(button.dataset.history);}));
 }
 
-$('login-form').onsubmit=async event=>{event.preventDefault();$('login-submit').disabled=true;$('login-error').textContent='';try{const actor=await api('/api/auth/login',{login:$('login').value,password:$('password').value});$('password').value='';await enter(actor);}catch(error){$('login-error').textContent=error.message;}finally{$('login-submit').disabled=false;}};
+$('login-form').onsubmit=async event=>{event.preventDefault();if(checkingLogin)return;$('login-submit').disabled=true;$('login-error').textContent='';try{const actor=await api('/api/auth/login',{login:$('login').value,password:$('password').value});$('password').value='';await enter(actor);}catch(error){$('login-error').textContent=error.message;}finally{$('login-submit').disabled=false;}};
 document.querySelectorAll('[data-login]').forEach(button=>button.onclick=()=>{$('login').value=button.dataset.login;$('password').focus();});
 $('logout').onclick=()=>action(async()=>{await api('/api/auth/logout',{});history.replaceState(null,'',location.pathname);showLogin();});
 $('my-activity').onclick=()=>action(async()=>{const rows=await api('/api/auth/activity');modal('Мои входы в систему',rows.map(e=>`<div class="auth-entry">${e.kind==='login'?'Вход':'Выход'} · ${dt(e.created_at)}</div>`).join(''));});
@@ -249,4 +250,4 @@ $('prepare').onclick=()=>send('Подготовь черновик заявки 
 $('figure-close').onclick=()=>$('figure-viewer').close();$('figure-larger').onclick=()=>zoomFigure(.5);$('figure-smaller').onclick=()=>zoomFigure(-.5);$('figure-left').onclick=()=>rotateFigure(-90);$('figure-right').onclick=()=>rotateFigure(90);
 document.querySelectorAll('[data-close]').forEach(button=>button.onclick=()=>$(button.dataset.close).close());
 $('fleet-open').onclick=()=>action(async()=>{const data=await api('/api/fleet');const names={critical:'Срочно проверить',attention:'Требует внимания',repeat:'Повторить запись',normal:'Норма'};modal('Последние проверки автопарка',`<p class="muted">Сводка основана на подготовленных результатах Mock ML.</p>${data.vehicles.map(v=>`<button class="fleet-row" data-vehicle="${esc(v.vehicle_id)}"><span><b>${esc(v.vehicle_id)}</b> · ${esc(v.make)} · ${esc(v.engine_model)}</span><span>${names[v.category]}</span></button>`).join('')}`);$('content-body').querySelectorAll('[data-vehicle]').forEach(button=>button.onclick=()=>{$('content-modal').close();selectVehicle(button.dataset.vehicle);});});
-(async()=>{try{await enter(await api('/api/auth/me'));}catch(error){showLogin();if(error.message !== 'Войдите под своим профилем мастера' && !error.message.startsWith('Сеанс'))$('login-error').textContent=error.message;}})();
+(async()=>{try{await enter(await api('/api/auth/me'));}catch(error){showLogin(false);if(error.message !== 'Войдите под своим профилем мастера' && !error.message.startsWith('Сеанс'))$('login-error').textContent=error.message;}finally{checkingLogin=false;$('login-submit').disabled=false;$('login-submit').textContent='Войти';}})();
