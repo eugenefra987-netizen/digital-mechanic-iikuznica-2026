@@ -40,7 +40,9 @@
 
 ## Запуск локально
 
-Нужны Python 3.12+, `pdftotext` и `pdftoppm` (пакет `poppler-utils`), доступ к OpenAI через gateway и шесть PDF заказчика. PDF **не входят в репозиторий**. Их следует поместить в отдельную закрытую папку и указать её в `MANUALS_DIR`. Имена файлов должны соответствовать списку в `app/rag.py`. Не публикуйте извлечённый текст или поисковый индекс.
+Нужны Python 3.12+, `pdftotext` и `pdftoppm` (пакет `poppler-utils`), доступ к OpenAI через gateway, шесть PDF заказчика и `vehicles.json` из архива заглушек. PDF, карточки машин, результаты диагностики и справочник `fault_types.json` **не входят в текущую публичную версию репозитория**. Получите их из материалов выбранной задачи в личном кабинете хакатона и поместите в отдельную закрытую папку. Ссылку на материалы не сохраняйте в коде или Git. Подробнее — [закрытые данные](data/README.md).
+
+В `MANUALS_DIR` укажите папку PDF, в `VEHICLES_PATH` — файл `vehicles.json`. Имена PDF должны соответствовать списку в `app/rag.py`. Процессам Mock ML и Mock ТОиР передайте путь к тому же `vehicles.json` через `MOCK_DATA_PATH`. Не публикуйте исходные JSON, извлечённый текст или поисковый индекс.
 
 ```bash
 python3 -m venv .venv
@@ -48,7 +50,7 @@ python3 -m venv .venv
 cp .env.example .env
 ```
 
-В `.env` укажите `MANUALS_DIR`, `INDEX_DIR`, `STATE_DB`, `OPENAI_GATEWAY_URL`, `OPENAI_MODEL` и `OPENAI_GATEWAY_TOKEN_FILE`. Ключ OpenAI хранится только на сервере gateway; приложению нужен отдельный токен доступа к gateway. `.env` игнорируется Git.
+В `.env` укажите `VEHICLES_PATH`, `MANUALS_DIR`, `INDEX_DIR`, `STATE_DB`, `OPENAI_GATEWAY_URL`, `OPENAI_MODEL` и `OPENAI_GATEWAY_TOKEN_FILE`. Приложение читает `.env` при запуске; Mock ML и Mock ТОиР получают `MOCK_DATA_PATH` из окружения, как в командах ниже. Ключ OpenAI хранится только на сервере gateway; приложению нужен отдельный токен доступа к gateway. `.env` игнорируется Git.
 
 Для согласованных тестовых профилей задайте `DEMO_LOGIN_PASSWORD=123456`. На локальном HTTP также задайте `WORKSHOP_COOKIE_SECURE=false`; на HTTPS оставьте `true`. При первом входе создаются:
 
@@ -81,8 +83,8 @@ cp .env.example .env
 Запустите три процесса из корня репозитория:
 
 ```bash
-.venv/bin/uvicorn mock_ml.app:app --port 8001
-.venv/bin/uvicorn mock_toir.app:app --port 8002
+MOCK_DATA_PATH=/absolute/private/path/to/vehicles.json .venv/bin/uvicorn mock_ml.app:app --port 8001
+MOCK_DATA_PATH=/absolute/private/path/to/vehicles.json .venv/bin/uvicorn mock_toir.app:app --port 8002
 .venv/bin/uvicorn app.main:app --port 8000
 ```
 
@@ -106,3 +108,5 @@ Mock ML: `POST /diagnose` с `vehicle_id`, `session_id` возвращает `no
 Mock API, спецификации и синтетические данные предоставлены ООО «НейроДВС» в материалах задания 26.11.2026. Проект не обрабатывает WAV, не обучает акустическую модель и не подключается к реальной 1С. Результат ML — предположение, окончательное решение принимает механик. Технические ответы должны опираться на найденную страницу руководства; при недостатке сведений агент сообщает об этом.
 
 Руководства заказчика, извлечённый текст и индекс остаются вне публичной истории Git согласно разъяснению организатора в чате задачи от 26.11.2026.
+
+По уточнению организатора от 27.11.2026 исходные JSON заглушек сняты с отслеживания отдельным коммитом и добавлены в `.gitignore`. История коммитов сохранена согласно требованиям конкурса; эта правка убирает данные из текущей публичной версии, а не из старых коммитов. Для запуска на стенде файлы остаются в закрытом окружении.
