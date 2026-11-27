@@ -8,6 +8,8 @@ from app import main
 def test_agent_runs_gateway_function_call_roundtrip(monkeypatch):
     monkeypatch.setattr(main, "GATEWAY_URL", "https://gateway.example")
     monkeypatch.setattr(main, "GATEWAY_TOKEN", "test-gateway-token")
+    monkeypatch.setattr(main, "MODEL", "gpt-6.2-sol")
+    monkeypatch.setattr(main, "REASONING_EFFORT", "low")
     replies = iter([
         {"status": "completed", "usage": {"input_tokens": 10, "output_tokens": 4},
          "output": [{"type": "function_call", "call_id": "call_1", "name": "diagnose_engine",
@@ -51,6 +53,7 @@ def test_agent_runs_gateway_function_call_roundtrip(monkeypatch):
     assert response["answer"] == "Проверка выполнена."
     assert response["usage"] == {"input_tokens": 22, "output_tokens": 12}
     assert len(requests) == 2
+    assert all(kwargs["json"]["model"] == "gpt-6.2-sol" and kwargs["json"]["reasoning"] == {"effort":"low"} for _,kwargs in requests)
     assert all(url == "https://gateway.example/v1/responses" for url, _ in requests)
     assert all(kwargs["headers"] == {"Authorization": "Bearer test-gateway-token"} for _, kwargs in requests)
     assert requests[0][1]["json"]["tools"][0]["name"] == "diagnose_engine"

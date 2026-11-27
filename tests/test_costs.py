@@ -148,3 +148,33 @@ def test_api_keeps_billed_incomplete_response_and_records_retry_as_a_new_turn(cl
     assert report['totals']['input_tokens']==24000 and report['unpriced_calls']==0
     assert report['legacy_requests']==0
     assert sum(e['kind']=='agent_error' for e in store.case(cid)['events'])==2
+
+
+def test_gpt62_rates_include_cached_reads_writes_and_reasoning_once():
+    result=quote(usage(),'gpt-6.2-sol',at='2026-11-27')
+    expected=1000*Decimal('2')+4000*Decimal('.1')+3000*Decimal('2.5')+4000*5+1000*10
+    assert result['usd_nano']==int(expected*1000)
+    assert result['price']['model']=='gpt-6.2-sol'
+    assert result['price']['input']=='2.00' and result['price']['output']=='10.00'
+    assert quote(usage(),'gpt-6.2-sol-2026-11-18',at='2026-11-27')['usd_nano']==result['usd_nano']
+    assert quote(usage(),'gpt-6.2-sol',at='2026-12-01')['pricing_reason'] is None
+
+
+def test_switching_model_preserves_old_charges_and_forecasts_only_current_model(client,store):
+    case=new_case(client)
+    meter=CostMeter(lambda:store,lambda:'gpt-6.2-sol')
+    context={'case_id':case['case_id'],'actor_id':client.actor['id'],'turn_id':uuid4().hex,'message':'Старый замер'}
+    first=meter.begin(context,'gpt-5.6-sol',1)
+    meter.finish(first,{'id':'resp-legacy-56','model':'gpt-5.6-sol','status':'completed','usage':usage(),'output':[]},200)
+    old_charge=meter.report()['totals']['rub_nano']
+    assert meter.report()['average_request_rub'] is None
+    second=meter.begin({**context,'turn_id':uuid4().hex,'message':'Новый замер'},'gpt-6.2-sol',1)
+    meter.finish(second,{'id':'resp-current-62','model':'gpt-6.2-sol','status':'completed','usage':usage(),'output':[]},200)
+    report=meter.report()
+    new_charge=quote(usage(),'gpt-6.2-sol',at='2026-11-27')['rub_nano']
+    assert report['totals']['rub_nano']==old_charge+new_charge
+    assert report['calls'][0]['rub_nano']==old_charge
+    assert report['calls'][0]['price']['model']=='gpt-5.6-sol'
+    assert report['price_card']['model']=='gpt-6.2-sol'
+    assert report['average_request_rub']==new_charge/1e9
+    assert report['projection_requests']==1 and report['priced_requests']==2

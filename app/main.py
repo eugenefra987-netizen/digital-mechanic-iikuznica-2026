@@ -36,7 +36,8 @@ INDEX_DIR = Path(os.getenv("INDEX_DIR", ROOT / "indexes"))
 STATE_DB = Path(os.getenv("STATE_DB", ROOT / "private_data" / "tickets.sqlite3"))
 ML_URL = os.getenv("MOCK_ML_URL", "http://127.0.0.1:8001").rstrip("/")
 TOIR_URL = os.getenv("MOCK_TOIR_URL", "http://127.0.0.1:8002").rstrip("/")
-MODEL = os.getenv("OPENAI_MODEL", "gpt-5.6-sol")
+MODEL = os.getenv("OPENAI_MODEL", "gpt-6.2-sol")
+REASONING_EFFORT = os.getenv("OPENAI_REASONING_EFFORT", "none" if MODEL.startswith("gpt-5.") else "low")
 GATEWAY_URL = os.getenv("OPENAI_GATEWAY_URL", "").rstrip("/")
 GATEWAY_TOKEN = os.getenv("OPENAI_GATEWAY_TOKEN", "")
 if not GATEWAY_TOKEN and os.getenv("OPENAI_GATEWAY_TOKEN_FILE"):
@@ -50,7 +51,7 @@ AGENT_SESSIONS: dict[str, dict] = {}
 LOCK = threading.RLock()
 app = FastAPI(title="Цифровой механик", version="0.1")
 WORKSHOP = WorkshopStore(STATE_DB, VEHICLES, os.getenv("DEMO_LOGIN_PASSWORD", ""))
-METER = CostMeter(lambda: WORKSHOP)
+METER = CostMeter(lambda: WORKSHOP, lambda: MODEL)
 install_workshop(app, lambda: WORKSHOP, os.getenv("WORKSHOP_COOKIE_SECURE", "true").lower() == "true")
 
 
@@ -453,7 +454,7 @@ def _agent_turn(req: AgentRequest, state: dict | None = None):
         for call_index in range(1, 7):
             payload = {"model": MODEL, "instructions": _system(state, req.confirm_ticket),
                        "input": input_items, "tools": RESPONSE_TOOLS,
-                       "max_output_tokens": 1800, "reasoning": {"effort": "none"}, "store": False}
+                       "max_output_tokens": 1800, "reasoning": {"effort": REASONING_EFFORT}, "store": False}
             meter_context = state.get('meter_context')
             call_id = METER.begin(meter_context, MODEL, call_index) if meter_context else None
             started = time.perf_counter()
