@@ -43,14 +43,14 @@ def test_figure_search_filters_engine_before_ranking_and_rejects_no_match(tmp_pa
     assert not caption_applies("ЯМЗ-236М2", "Рисунок 2. Вал коленчатый 238-1005008")
 
 
-def test_unknown_figure_cannot_request_an_arbitrary_page(monkeypatch):
+def test_unknown_figure_cannot_request_an_arbitrary_page(monkeypatch, client, store):
     state = {"vehicle_id": "M333YK47", "sources": {}}
     monkeypatch.setattr(main, "render_page", lambda *args: pytest.fail("must not render"))
     assert "error" in main._inspect_figure(state, "../../etc/passwd")
     state["sources"]["wrong-engine"] = {"kind": "figure", "engines": ("ЗМЗ-40905.10",)}
     assert "error" in main._inspect_figure(state, "wrong-engine")
-    main.AGENT_SESSIONS["figure-private-session"] = {"sources": {}}
-    assert TestClient(main.app).get("/api/source/figure-private-session/unknown/page").status_code == 404
+    case = store.create_case(client.actor, "M333YK47", 100000)
+    assert client.get(f"/api/source/{case['case_id']}/unknown/page").status_code == 404
 
 
 def test_inspect_supplies_original_image_to_gateway_only_in_current_turn(monkeypatch):
@@ -84,7 +84,7 @@ def test_inspect_supplies_original_image_to_gateway_only_in_current_turn(monkeyp
             return SimpleNamespace(raise_for_status=lambda: None, json=lambda: next(replies))
 
     monkeypatch.setattr(main.httpx, "Client", FakeClient)
-    result = main.agent(main.AgentRequest(browser_id=browser_id, vehicle_id="M333YK47",
+    result = main._agent_turn(main.AgentRequest(browser_id=browser_id, vehicle_id="M333YK47",
                                         session_id="S-0005", message="Объясни позиции схемы S1"))
     image = requests[1]["input"][-1]["content"][-1]
     assert image["type"] == "input_image"

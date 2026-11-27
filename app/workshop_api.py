@@ -1,0 +1,134 @@
+"""HTTP boundary: actor identity comes only from the authenticated server session."""
+
+import hmac
+from typing import Literal
+from urllib.parse import urlsplit
+
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
+from starlette.concurrency import run_in_threadpool
+
+
+COOKIE = "mechanic_session"
+
+
+class Input(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class Login(Input):
+    login: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=256)
+
+
+class NewCase(Input):
+    vehicle_id: str = Field(min_length=1, max_length=40)
+    mileage: int = Field(ge=0, le=10_000_000, strict=True)
+    complaint: str = Field(default="", max_length=4000)
+    assigned_to: int | None = None
+
+
+class Identity(Input):
+    status: Literal["confirmed", "discrepancy", "unknown"]
+    note: str = Field(default="", max_length=2000)
+
+
+class Note(Input):
+    kind: Literal["observation", "diagnostic", "repair", "parts_request", "comment"]
+    body: str = Field(min_length=1, max_length=6000)
+    performer_id: int | None = None
+    helper_ids: list[int] = Field(default_factory=list, max_length=10)
+
+
+class Stage(Input):
+    stage: Literal["reception", "diagnostics", "repair", "waiting_parts", "completed"]
+    result: str = Field(default="", max_length=6000)
+
+
+def install_workshop(app: FastAPI, get_store, secure_cookie: bool):
+    @app.middleware("http")
+    async def workshop_auth(request: Request, call_next):
+        path = request.url.path
+        if path.startswith("/api/"):
+            origin = request.headers.get("origin")
+            if request.method not in ("GET", "HEAD", "OPTIONS") and origin and urlsplit(origin).netloc != request.headers.get("host"):
+                return JSONResponse(status_code=403, content={"detail": "Запрос с другого сайта отклонён"})
+            if path not in ("/api/auth/login", "/api/health"):
+                try:
+                    actor = await run_in_threadpool(get_store().authenticate, request.cookies.get(COOKIE, ""))
+                except HTTPException as exc:
+                    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail}, headers={"Cache-Control": "no-store"})
+                request.state.actor = actor
+                if request.method not in ("GET", "HEAD", "OPTIONS"):
+                    if not hmac.compare_digest(request.headers.get("x-csrf-token", ""), actor["csrf_token"]):
+                        return JSONResponse(status_code=403, content={"detail": "Профиль входа изменился. Обновите страницу перед продолжением"})
+        response = await call_next(request)
+        if path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @app.post("/api/auth/login")
+    def login(body: Login, request: Request, response: Response):
+        raw, actor = get_store().login(body.login.strip(), body.password, request.client.host if request.client else "local")
+        response.set_cookie(COOKIE, raw, max_age=12*60*60, secure=secure_cookie, httponly=True, samesite="strict", path="/")
+        return actor
+
+    @app.get("/api/auth/me")
+    def me(request: Request):
+        return request.state.actor
+
+    @app.post("/api/auth/logout")
+    def logout(request: Request, response: Response):
+        get_store().logout(request.state.actor)
+        response.delete_cookie(COOKIE, path="/", secure=secure_cookie, httponly=True, samesite="strict")
+        return {"status": "logged_out"}
+
+    @app.get("/api/auth/activity")
+    def activity(request: Request):
+        return get_store().activity(request.state.actor)
+
+    @app.get("/api/masters")
+    def masters():
+        return get_store().masters()
+
+    @app.get("/api/vehicle/{vehicle_id}/passport")
+    def passport(vehicle_id: str):
+        return get_store().passport(vehicle_id)
+
+    @app.get("/api/cases")
+    def cases(vehicle_id: str | None = None):
+        return get_store().cases(vehicle_id)
+
+    @app.post("/api/cases", status_code=201)
+    def new_case(body: NewCase, request: Request):
+        return get_store().create_case(request.state.actor, **body.model_dump())
+
+    @app.get("/api/cases/{case_id}")
+    def case(case_id: str):
+        return get_store().case(case_id)
+
+    def exclusive(case_id, operation):
+        lock = get_store().agent_lock(case_id)
+        if not lock.acquire(blocking=False):
+            raise HTTPException(409, "Агент обрабатывает запрос по обращению. Повторите действие после ответа")
+        try:
+            return operation()
+        finally:
+            lock.release()
+
+    @app.post("/api/cases/{case_id}/continue")
+    def continue_case(case_id: str, request: Request):
+        return exclusive(case_id, lambda: get_store().continue_case(case_id, request.state.actor))
+
+    @app.post("/api/cases/{case_id}/identity")
+    def identity(case_id: str, body: Identity, request: Request):
+        return exclusive(case_id, lambda: get_store().identity(case_id, request.state.actor, **body.model_dump()))
+
+    @app.post("/api/cases/{case_id}/notes", status_code=201)
+    def note(case_id: str, body: Note, request: Request):
+        return get_store().note(case_id, request.state.actor, **body.model_dump())
+
+    @app.post("/api/cases/{case_id}/stage")
+    def stage(case_id: str, body: Stage, request: Request):
+        return exclusive(case_id, lambda: get_store().stage(case_id, request.state.actor, **body.model_dump()))

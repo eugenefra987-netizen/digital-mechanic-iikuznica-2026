@@ -43,10 +43,11 @@ def test_agent_memory_does_not_reveal_selected_or_future_diagnosis():
 
 
 @pytest.mark.skipif(not (MANUALS_DIR / MANUALS[-1].filename).is_file(), reason="private manuals are not in Git")
-def test_citation_opens_the_exact_retrieved_pdf_page():
+def test_citation_opens_the_exact_retrieved_pdf_page(client, store):
     hit = MANUAL_INDEX.search("ЗМЗ-40905.10", "проверка гидронатяжителя цепи ГРМ", 1)[0]
-    AGENT_SESSIONS["source-test-20261126"] = {"sources": {"S1": hit}}
-    response = TestClient(app).get("/api/source/source-test-20261126/S1/page")
+    case = store.create_case(client.actor, "Y815BM178", 100000)
+    store.save_agent_state(case['case_id'], 'test', {"sources": {"S1": hit}})
+    response = client.get(f"/api/source/{case['case_id']}/S1/page")
     assert response.status_code == 200
     assert response.headers["content-type"] == "image/png"
     assert response.content.startswith(b"\x89PNG\r\n\x1a\n")

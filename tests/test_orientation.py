@@ -73,10 +73,10 @@ def test_render_rotates_page_without_changing_original_and_manual_turn_is_additi
     assert sha256(path.read_bytes()).hexdigest() == digest
 
 
-def test_page_endpoint_rejects_non_cardinal_rotation():
-    browser_id = 'rotation-validation-test'
-    main.AGENT_SESSIONS[browser_id] = {'sources': {'S1': {'filename': MANUALS[0].filename}}}
-    assert TestClient(main.app).get(f'/api/source/{browser_id}/S1/page?turn=45').status_code == 422
+def test_page_endpoint_rejects_non_cardinal_rotation(client, store):
+    case = store.create_case(client.actor, 'M333YK47', 100000)
+    store.save_agent_state(case['case_id'], 'test', {'sources': {'S1': {'filename': MANUALS[0].filename}}})
+    assert client.get(f"/api/source/{case['case_id']}/S1/page?turn=45").status_code == 422
 
 
 @pytest.mark.skipif(not (main.MANUALS_DIR / MANUALS[1].filename).is_file(), reason='private PDF is local only')

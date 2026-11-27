@@ -44,7 +44,7 @@ def test_agent_runs_gateway_function_call_roundtrip(monkeypatch):
 
     monkeypatch.setattr(main.httpx, "Client", FakeClient)
     monkeypatch.setattr(main, "_call_tool", lambda name, args, state, confirmed: {"result": "normal"})
-    response = main.agent(main.AgentRequest(
+    response = main._agent_turn(main.AgentRequest(
         browser_id="gateway-test-20261126", vehicle_id="O819CY198", session_id="S-0100",
         message="Проверь двигатель"))
 
