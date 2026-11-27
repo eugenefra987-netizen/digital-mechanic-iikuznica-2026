@@ -3,3 +3,4 @@ uvicorn==0.54.0
 httpx==0.28.1
 scikit-learn==1.9.1
 python-dotenv==1.2.4
+pypdf==7.2.0

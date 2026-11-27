@@ -8,12 +8,16 @@ import re
 import subprocess
 import xml.etree.ElementTree as ET
 from functools import lru_cache
+from io import BytesIO
 from pathlib import Path
 
 import numpy as np
+from pypdf import PdfReader, PdfWriter
+from pypdf.errors import PdfReadError
 from sklearn.feature_extraction.text import TfidfVectorizer
 
 from app.rag import MANUALS
+from app.orientation import ANGLES, detect_rotation, upright_rotation
 
 
 NS = {"p": "http://www.w3.org/1999/xhtml"}
@@ -110,6 +114,9 @@ class FigureIndex:
             xml = subprocess.run(["pdftotext", "-bbox-layout", str(source), "-"],
                                  check=True, capture_output=True, timeout=120).stdout
             found = extract_figures(xml, manual)
+            reader = PdfReader(source)
+            for record in found:
+                record["rotation"] = upright_rotation(reader.pages[record["pdf_page"] - 1], record["caption"])
             records.extend(found)
             counts[manual.filename] = len(found)
         if not records:
@@ -124,7 +131,8 @@ class FigureIndex:
         temp.chmod(0o600)
         temp.replace(self.index_dir / "figure_index.pkl")
         self.records, self.vectorizer, self.matrix = records, vectorizer, matrix
-        return {"figures": len(records), "by_manual": counts}
+        return {"figures": len(records), "by_manual": counts,
+                "rotated_figures": sum(bool(r["rotation"]) for r in records)}
 
     def load(self):
         with (self.index_dir / "figure_index.pkl").open("rb") as file:
@@ -154,14 +162,35 @@ class FigureIndex:
 
 @lru_cache(maxsize=16)
 def render_page(manuals_dir: str, filename: str, pdf_page: int, scale: int = 1500,
-                jpeg: bool = False) -> bytes:
+                jpeg: bool = False, caption: str = "", rotation: int | None = None,
+                turn: int = 0) -> bytes:
     """Only allow known manuals, never arbitrary paths supplied by the LLM/client."""
     if filename not in {m.filename for m in MANUALS} or pdf_page < 1:
         raise ValueError("Неизвестное руководство или страница")
     manual = Path(manuals_dir) / filename
     if not manual.is_file():
         raise FileNotFoundError(manual)
+    if turn not in ANGLES or (rotation is not None and rotation not in ANGLES):
+        raise ValueError("Допустимы повороты 0, 90, 180 и 270 градусов")
+    automatic = detect_rotation(str(manual), pdf_page, caption) if rotation is None else rotation
+    correction = (automatic + turn) % 360
     format_args = ["-jpeg", "-jpegopt", "quality=88"] if jpeg else ["-png"]
-    return subprocess.run(["pdftoppm", "-f", str(pdf_page), "-l", str(pdf_page),
-                           "-scale-to", str(scale), "-singlefile", *format_args, str(manual)],
-                          capture_output=True, check=True, timeout=20).stdout
+    data = None
+    source, page_number = str(manual), str(pdf_page)
+    if correction:
+        try:
+            reader = PdfReader(manual)
+            if not 1 <= pdf_page <= len(reader.pages):
+                raise ValueError("Страница за пределами PDF")
+            writer = PdfWriter()
+            page = writer.add_page(reader.pages[pdf_page - 1], excluded_keys=["/Annots", "/B"])
+            page.rotate(correction)
+            buffer = BytesIO()
+            writer.write(buffer)
+            data = buffer.getvalue()
+            source, page_number = "-", "1"
+        except PdfReadError as exc:
+            raise ValueError("Не удалось повернуть страницу PDF") from exc
+    return subprocess.run(["pdftoppm", "-f", page_number, "-l", page_number,
+                           "-scale-to", str(scale), "-singlefile", *format_args, source],
+                          input=data, capture_output=True, check=True, timeout=20).stdout

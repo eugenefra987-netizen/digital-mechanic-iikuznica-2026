@@ -208,7 +208,8 @@ def _inspect_figure(state: dict, source_id: str) -> dict:
     if source_id not in pending and len(pending) >= 2:
         return {"error": "За один ответ можно разобрать две схемы. Для следующей задайте отдельный вопрос."}
     try:
-        data = render_page(str(MANUALS_DIR), source["filename"], source["pdf_page"], 1600, True)
+        data = render_page(str(MANUALS_DIR), source["filename"], source["pdf_page"], 1600, True,
+                           source.get("caption", ""), source.get("rotation"))
     except (OSError, ValueError, subprocess.SubprocessError):
         return {"error": "Не удалось открыть оригинальное изображение схемы; визуальный разбор недоступен"}
     if len(data) > 550_000:
@@ -372,14 +373,18 @@ def fleet():
 
 
 @app.get("/api/source/{browser_id}/{source_id}/page")
-def source_page(browser_id: str, source_id: str, full: bool = False):
+def source_page(browser_id: str, source_id: str, full: bool = False, turn: int = 0):
     """Show only a page the agent actually retrieved for this browser session."""
     state = AGENT_SESSIONS.get(browser_id)
     source = state["sources"].get(source_id) if state else None
     if not source:
         raise HTTPException(404, "Источник не найден в текущем диалоге")
+    if turn not in (0, 90, 180, 270):
+        raise HTTPException(422, "Допустимы повороты 0, 90, 180 и 270 градусов")
     try:
-        image = render_page(str(MANUALS_DIR), source["filename"], int(source["pdf_page"]), 2400 if full else 1200)
+        image = render_page(str(MANUALS_DIR), source["filename"], int(source["pdf_page"]),
+                            2400 if full else 1200, False, source.get("caption", ""),
+                            source.get("rotation"), turn)
     except FileNotFoundError as exc:
         raise HTTPException(404, "Руководство недоступно") from exc
     except (subprocess.SubprocessError, OSError, ValueError) as exc:

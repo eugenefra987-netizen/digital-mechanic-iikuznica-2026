@@ -56,12 +56,17 @@ def test_unknown_figure_cannot_request_an_arbitrary_page(monkeypatch):
 def test_inspect_supplies_original_image_to_gateway_only_in_current_turn(monkeypatch):
     monkeypatch.setattr(main, "GATEWAY_URL", "https://gateway.example")
     monkeypatch.setattr(main, "GATEWAY_TOKEN", "test-token")
-    monkeypatch.setattr(main, "render_page", lambda *args: b"original-jpeg-fixture")
+    rendered = []
+    def fake_render(*args):
+        rendered.append(args)
+        return b"original-jpeg-fixture"
+    monkeypatch.setattr(main, "render_page", fake_render)
     browser_id = "figure-gateway-roundtrip"
     state = main._state(browser_id, "M333YK47", "S-0005")
     state["sources"] = {"S1": {"kind": "figure", "engines": ("ЯМЗ-236М2",),
                               "manual": "Synthetic manual", "filename": MANUALS[0].filename,
-                              "pdf_page": 2, "caption": "Учебный рисунок", "text": "Учебные обозначения"}}
+                              "pdf_page": 2, "caption": "Учебный рисунок", "rotation": 90,
+                              "text": "Учебные обозначения"}}
     replies = iter([
         {"status": "completed", "output": [{"type": "function_call", "call_id": "figure_call",
          "name": "inspect_figure", "arguments": '{"source_id":"S1"}'}]},
@@ -85,6 +90,7 @@ def test_inspect_supplies_original_image_to_gateway_only_in_current_turn(monkeyp
     assert image["type"] == "input_image"
     assert image["image_url"].startswith("data:image/jpeg;base64,")
     assert image["detail"] == "high"
+    assert rendered[0][-2:] == ("Учебный рисунок", 90)
     assert result["figures"][0]["caption"] == "Учебный рисунок"
     assert state["pending_images"] == {}
     assert "base64" not in str(state["history"])

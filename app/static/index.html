@@ -52,11 +52,13 @@
     .figure-error { color: #a54132; font-size: 12px; }
     .figure-viewer { width: min(1100px, 96vw); max-width: 96vw; height: 94vh; max-height: 94vh; padding: 0; border: 0; border-radius: 12px; color: #182433; }
     .figure-viewer::backdrop { background: #0d2535b8; }
+    .figure-viewer[open] { display: flex; flex-direction: column; }
     .figure-toolbar { display: flex; gap: 10px; align-items: center; padding: 12px; border-bottom: 1px solid #dce5e9; background: white; }
     .figure-toolbar h2 { flex: 1; font-size: 14px; margin: 0; }
     .figure-toolbar button { flex: 0 0 auto; min-width: 36px; min-height: 36px; border: 1px solid #cdd9df; border-radius: 8px; background: #f4f8f9; }
-    .figure-viewport { overflow: auto; height: calc(100% - 75px); background: #e9eff2; }
+    .figure-viewport { flex: 1; min-height: 0; overflow: auto; background: #e9eff2; }
     .figure-viewport img { display: block; width: 100%; max-width: none; height: auto; margin: 0 auto; background: white; }
+    @media (max-width: 680px) { .figure-toolbar { flex-wrap: wrap; } .figure-toolbar h2 { flex: 1 0 100%; } }
     .composer { padding: 17px 30px 22px; background: white; border-top: 1px solid #e3e9ed; }
     .composer-inner { max-width: 750px; margin: auto; }
     .quick { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 13px; }
@@ -131,7 +133,7 @@
   <aside class="evidence"><h2>Данные и источники</h2><section><h3>Результат ML</h3><div id="diagnosis" class="hint">Выберите проверку и нажмите «Получить диагностику».</div></section><section><h3>История машины</h3><div id="trend" class="hint">Загрузка истории…</div></section><section><h3>Руководство</h3><div id="sources" class="hint">Найденные страницы появятся после поиска.</div></section><section><h3>Заявка ТОиР</h3><div id="ticket" class="hint">Заявка создаётся только после подтверждения механика.</div></section><p class="footer-note">Прототип использует синтетические результаты Mock ML. Вывод предварительный: окончательное решение принимает механик.</p></aside>
 </div>
 <div class="fleet-overlay" id="fleet-overlay" hidden><div class="fleet-panel"><div class="fleet-title"><div><h2>Состояние автопарка</h2><p>Последняя проверка каждого транспортного средства</p></div><button class="close" id="fleet-close" aria-label="Закрыть">×</button></div><div class="fleet-counts" id="fleet-counts"></div><div class="fleet-table" id="fleet-table"></div></div></div>
-<dialog class="figure-viewer" id="figure-viewer" aria-labelledby="figure-title"><div class="figure-toolbar"><h2 id="figure-title">Рисунок из руководства</h2><button id="figure-smaller" aria-label="Уменьшить">−</button><span id="figure-scale" aria-live="polite">100%</span><button id="figure-larger" aria-label="Увеличить">+</button><button id="figure-close" aria-label="Закрыть схему">×</button></div><div class="figure-viewport"><img id="figure-full" alt="Оригинальная страница руководства"></div></dialog>
+<dialog class="figure-viewer" id="figure-viewer" aria-labelledby="figure-title"><div class="figure-toolbar"><h2 id="figure-title">Рисунок из руководства</h2><button id="figure-smaller" aria-label="Уменьшить">−</button><span id="figure-scale" aria-live="polite">100%</span><button id="figure-larger" aria-label="Увеличить">+</button><button id="figure-left" aria-label="Повернуть влево" title="Повернуть влево">↶</button><button id="figure-right" aria-label="Повернуть вправо" title="Повернуть вправо">↷</button><button id="figure-close" aria-label="Закрыть схему">×</button></div><div class="figure-viewport"><img id="figure-full" alt="Оригинальная страница руководства"></div></dialog>
 <script>
   const $ = id => document.getElementById(id);
   const browserId = localStorage.getItem('mechanic-browser-id') || crypto.randomUUID();
@@ -140,21 +142,32 @@
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const formatted = s => esc(s).replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>').replace(/^---+$/gm, '');
   const dt = s => new Date(s).toLocaleString('ru-RU', {timeZone:'Europe/Moscow',day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'});
-  function sourceUrl(source, full=false) {
-    return `/api/source/${encodeURIComponent(browserId)}/${encodeURIComponent(source.id)}/page${full ? '?full=true' : ''}`;
+  function sourceUrl(source, full=false, turn=0) {
+    const params = new URLSearchParams({orientation: 'upright'});
+    if (full) params.set('full', 'true');
+    if (turn) params.set('turn', String(turn));
+    return `/api/source/${encodeURIComponent(browserId)}/${encodeURIComponent(source.id)}/page?${params}`;
   }
   let figureScale = 1;
+  let activeFigure = null, figureTurn = 0;
   function zoomFigure(delta) {
     figureScale = Math.max(1, Math.min(3, figureScale + delta));
     $('figure-full').style.width = `${figureScale * 100}%`;
     $('figure-scale').textContent = `${Math.round(figureScale * 100)}%`;
   }
   function openFigure(source) {
+    activeFigure = source; figureTurn = 0;
     $('figure-title').textContent = `${source.caption} · ${source.manual} · PDF-стр. ${source.pdf_page}`;
     $('figure-full').src = sourceUrl(source, true);
     $('figure-full').alt = `${source.caption}. Оригинальная PDF-страница ${source.pdf_page}`;
     figureScale = 1; zoomFigure(0);
     $('figure-viewer').showModal();
+    document.querySelector('.figure-viewport').scrollTo(0, 0);
+  }
+  function rotateFigure(delta) {
+    if (!activeFigure) return;
+    figureTurn = (figureTurn + delta + 360) % 360;
+    $('figure-full').src = sourceUrl(activeFigure, true, figureTurn);
     document.querySelector('.figure-viewport').scrollTo(0, 0);
   }
   function chat(role, text, figures=[]) {
@@ -245,6 +258,8 @@
   $('figure-close').onclick = () => $('figure-viewer').close();
   $('figure-larger').onclick = () => zoomFigure(.5);
   $('figure-smaller').onclick = () => zoomFigure(-.5);
+  $('figure-left').onclick = () => rotateFigure(-90);
+  $('figure-right').onclick = () => rotateFigure(90);
   $('prepare').onclick = () => send('Подготовь черновик заявки на дефектовку по этой проверке, с работами и источниками из руководства.');
   $('vehicle').onchange = e => selectVehicle(e.target.value);
   $('fleet-open').onclick = async () => {
