@@ -26,6 +26,7 @@ from app.figures import FigureIndex, render_page
 from app.workshop import WorkshopStore
 from app.workshop_api import install_workshop
 from app.costs import CostMeter
+from app.page_display import cited_display_pages
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -568,6 +569,8 @@ def _agent_turn(req: AgentRequest, state: dict | None = None):
                   f"(оценка отклонения {diagnosis['anomaly_score']:.2f}, уверенность {diagnosis['confidence']:.2f}). "
                   f"{state['compatibility_warning']} Нужны очная дефектовка и дополнительная документация.")
     answer = state.get("control_answer") or answer
+    if not state.get("control_answer") and not state["shown_pages"] and not state["shown_figures"]:
+        state["shown_pages"] = [s["id"] for s in cited_display_pages(req.message, answer, state["sources"].values(), _engine_vehicle(state)["engine_model"])]
     state["history"][-1] = {"role": "assistant", "content": answer}
     with _db() as db:
         ticket = db.execute("SELECT ticket_id FROM tickets WHERE vehicle_id=? AND session_id=?",

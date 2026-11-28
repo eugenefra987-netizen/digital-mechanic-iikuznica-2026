@@ -226,10 +226,17 @@ function zoomFigure(delta) { figureScale = Math.max(1,Math.min(3,figureScale+del
 function openFigure(source, context) {
   activeFigure = source; figureContext = context; figureTurn = 0; figureScale = 1; zoomFigure(0);
   $('figure-title').textContent = `${source.caption || 'Страница руководства'} · ${source.manual} · PDF-стр. ${source.pdf_page}`;
-  $('figure-full').src = sourceUrl(source,context,true); $('figure-full').alt = source.caption || 'Оригинальная страница руководства';
+  loadFigure(); $('figure-full').alt = source.caption || 'Оригинальная страница руководства';
   $('figure-viewer').showModal(); document.querySelector('.figure-viewport').scrollTo(0,0);
 }
-function rotateFigure(delta) { if (!activeFigure) return; figureTurn = (figureTurn+delta+360)%360; $('figure-full').src = sourceUrl(activeFigure,figureContext,true,figureTurn); }
+function loadFigure(retry=false) {
+  const status=$('figure-load-status'),img=$('figure-full');
+  status.hidden=false;status.textContent='Загружается оригинальная PDF-страница…';img.hidden=true;
+  img.onload=()=>{img.hidden=false;status.hidden=true;};
+  img.onerror=()=>{status.textContent='Не удалось загрузить страницу. ';const button=document.createElement('button');button.textContent='Повторить загрузку';button.onclick=()=>loadFigure(true);status.append(button);};
+  img.src=sourceUrl(activeFigure,figureContext,true,figureTurn)+(retry?'&retry='+Date.now():'');
+}
+function rotateFigure(delta) { if (!activeFigure) return; figureTurn = (figureTurn+delta+360)%360; loadFigure(); }
 function chat(role, text, author='', created='', response={}) {
   const message = document.createElement('div'); message.className = `message ${role}`;
   message.innerHTML = `<div class="message-meta">${role === 'user' ? esc(author) : `Помощник${author ? ' · запрос: '+esc(author) : ''}`} ${created ? '· '+dt(created) : ''}</div><div class="bubble">${formatted(text)}</div>`;
@@ -238,7 +245,7 @@ function chat(role, text, author='', created='', response={}) {
   const shownPages = [...(response.figures || []),...(response.pages || [])].filter((s,i,a)=>a.findIndex(t=>t.id===s.id)===i);
   for (const source of shownPages) {
     const figure = document.createElement('figure'); figure.className = 'manual-figure';
-    figure.innerHTML = `<img src="${esc(sourceUrl(source,context))}" alt="${esc(source.caption || 'Страница руководства')}" loading="lazy"><figcaption><strong>${esc(source.caption || 'Страница руководства')}</strong>${esc(source.manual)} · PDF-стр. ${source.pdf_page}<br>Оригинальная PDF-страница</figcaption><button class="figure-zoom" type="button">Открыть на весь экран</button>`;
+    figure.innerHTML = `<figcaption><strong>${esc(source.caption || 'Страница руководства')}</strong>${esc(source.manual)} · PDF-стр. ${source.pdf_page}<br>Оригинальная PDF-страница</figcaption><button class="figure-zoom primary page-open" type="button">Открыть PDF-страницу ${source.pdf_page} на весь экран</button><img src="${esc(sourceUrl(source,context))}" alt="${esc(source.caption || 'Страница руководства')}" loading="lazy">`;
     figure.querySelector('img').onclick = figure.querySelector('button').onclick = () => openFigure(source,context);
     figure.querySelector('img').onerror = function () { this.hidden=true; const note=document.createElement('p'); note.className='figure-error'; note.textContent='Страница сейчас недоступна. Повторите поиск схемы.'; figure.prepend(note); };
     message.querySelector('.bubble').append(figure);
@@ -285,7 +292,7 @@ async function send(message, confirmTicket=false) {
   $('conversation').scrollTop=$('conversation').scrollHeight;
   try {
     const data=await api('/api/agent',{case_id:caseId,vehicle_id:activeCase.vehicle_id,session_id:session,message,confirm_ticket:confirmTicket});
-    if (currentUser && activeCase?.case_id === caseId) {chat('assistant',data.answer,currentUser.full_name,new Date().toISOString(),data); renderEvidence(data); activeCase=await api(`/api/cases/${caseId}`);renderCase();}
+    if (currentUser && activeCase?.case_id === caseId) {chat('assistant',data.answer,currentUser.full_name,new Date().toISOString(),data); renderEvidence(data); activeCase=await api(`/api/cases/${caseId}`);renderCase();if(data.pages?.length)openFigure(data.pages[0],data.source_context || caseId);}
   } catch(error) {if(currentUser) toast(error.message);}
   finally {setBusy(false); $('conversation').scrollTop=$('conversation').scrollHeight;}
 }
@@ -307,7 +314,7 @@ function wireCaseList() {
 }
 
 $('login-form').onsubmit=async event=>{event.preventDefault();if(checkingLogin)return;$('login-submit').disabled=true;$('login-error').textContent='';try{const actor=await api('/api/auth/login',{login:$('login').value,password:$('password').value});$('password').value='';await enter(actor);}catch(error){$('login-error').textContent=error.message;}finally{$('login-submit').disabled=false;}};
-document.querySelectorAll('[data-login]').forEach(button=>button.onclick=()=>{$('login').value=button.dataset.login;$('password').focus();});
+document.querySelectorAll('[data-login]').forEach(button=>button.onclick=()=>{$('login').value=button.dataset.login;$('password').value='123456';$('login-error').textContent='';document.querySelectorAll('[data-login]').forEach(b=>b.setAttribute('aria-pressed',String(b===button)));$('login-submit').focus();});
 $('logout').onclick=()=>action(async()=>{await api('/api/auth/logout',{});history.replaceState(null,'',location.pathname);showLogin();});
 $('my-activity').onclick=()=>action(async()=>{$('profile-menu').open=false;const rows=await api('/api/auth/activity');modal('Мои входы в систему',rows.map(e=>`<div class="auth-entry">${e.kind==='login'?'Вход':'Выход'} · ${dt(e.created_at)}</div>`).join(''));});
 $('vehicle-search').oninput=renderSearch;$('vehicle-search').onfocus=renderSearch;
