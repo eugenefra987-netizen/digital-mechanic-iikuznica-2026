@@ -17,6 +17,7 @@ from uuid import uuid4
 from fastapi import HTTPException
 from app.costs import create_schema as create_cost_schema
 from app.repair_control import RepairControl, create_schema as create_repair_schema, explicit_issue
+from app.findings import Findings, create_schema as create_finding_schema, negative_result
 
 
 DEMO_USERS = (
@@ -80,6 +81,7 @@ class WorkshopStore:
         self._agent_locks: dict[str, threading.Lock] = {}
         self._dummy_hash = None
         self.control = RepairControl(self)
+        self.findings = Findings(self)
 
     def initialize(self):
         with self._init_lock:
@@ -142,6 +144,7 @@ class WorkshopStore:
                         db.execute(f"ALTER TABLE repair_cases ADD COLUMN {name} {declaration}")
                 create_cost_schema(db)
                 create_repair_schema(db)
+                create_finding_schema(db)
                 if self.demo_password:
                     for login, full_name, title in DEMO_USERS:
                         if not db.execute("SELECT 1 FROM masters WHERE login=?", (login,)).fetchone():
@@ -251,8 +254,9 @@ class WorkshopStore:
         return dict(row)
 
     def _event(self, db, case_pk, actor, kind, body, payload=None):
-        db.execute("INSERT INTO case_events(case_id,actor_id,auth_session_id,kind,body,payload,created_at) VALUES(?,?,?,?,?,?,?)",
+        cursor = db.execute("INSERT INTO case_events(case_id,actor_id,auth_session_id,kind,body,payload,created_at) VALUES(?,?,?,?,?,?,?)",
                    (case_pk, actor["id"], actor["auth_session_id"], kind, body, json.dumps(payload or {}, ensure_ascii=False), now()))
+        self.findings.capture_event(db, cursor.lastrowid)
         db.execute("UPDATE repair_cases SET updated_at=?,version=version+1 WHERE id=?", (now(), case_pk))
 
     def _case_json(self, db, row) -> dict:
@@ -262,6 +266,10 @@ class WorkshopStore:
         result["assigned_master"] = self._master(db, row["assigned_to"], False)
         result["closed_by_master"] = self._master(db, row["closed_by"], False) if row["closed_by"] else None
         result["stage_title"] = STAGES[row["stage"]]
+        result["completion_outcome"] = row["completion_outcome"] or ("unrepaired" if row["closed_at"] and negative_result(row["result"] or "") else "legacy_unreviewed" if row["closed_at"] else None)
+        if result["completion_outcome"] == "unrepaired":
+            result["stage_title"] = "Закрыто без ремонта"
+        result["outcome_source"] = "recorded" if row["completion_outcome"] else "closing_comment" if row["closed_at"] else None
         result["inspection_items"] = json.loads(row["inspection_items"])
         result["manual_supported"] = row["engine_model"] in ENGINE_FUELS
         result["ml_compatible"] = (row["engine_model"] == self.vehicles[row["vehicle_id"]]["engine_model"]
@@ -275,7 +283,9 @@ class WorkshopStore:
         with self.db() as db:
             profile = json.loads(db.execute("SELECT payload FROM vehicle_passports WHERE vehicle_id=?", (vehicle_id,)).fetchone()[0])
             latest = db.execute("SELECT mileage,created_at FROM repair_cases WHERE vehicle_id=? ORDER BY id DESC LIMIT 1", (vehicle_id,)).fetchone()
+            unresolved = db.execute("SELECT count(*) FROM repair_findings WHERE vehicle_id=? AND status='open'", (vehicle_id,)).fetchone()[0]
         return {**{k: v for k, v in vehicle.items() if k != "sessions"}, **profile,
+                "unresolved_findings": unresolved,
                 "last_mileage": latest["mileage"] if latest else profile["initial_mileage"],
                 "mileage_at": latest["created_at"] if latest else "2026-11-01T09:00:00+03:00",
                 "mileage_source": "entered" if latest else "synthetic",
@@ -329,6 +339,19 @@ class WorkshopStore:
             db.execute("UPDATE repair_cases SET assigned_to=? WHERE id=?", (actor["id"], row["id"]))
             self._event(db, row["id"], actor, "continued", "Работа с обращением продолжена",
                         {"previous_assignee": previous["full_name"], "assigned_to": actor["full_name"]})
+        return self.case(case_id)
+
+    def reopen(self, case_id, actor, reason):
+        self.control.supervisor(actor)
+        if not reason.strip():
+            raise HTTPException(422, "Укажите причину возобновления")
+        with self.db(write=True) as db:
+            row = self._case(db, case_id)
+            if not row["closed_at"]:
+                raise HTTPException(409, "Обращение уже открыто")
+            stage = "diagnostics" if row["identity_status"] == "confirmed" and row["inspection_status"] != "pending" else "reception"
+            db.execute("UPDATE repair_cases SET stage=?,closed_at=NULL,closed_by=NULL,result=NULL,completion_outcome=NULL,completion_check=NULL WHERE id=?", (stage, row["id"]))
+            self._event(db, row["id"], actor, "reopened", "Обращение возобновлено старшим смены", {"reason": reason.strip(), "previous_result": row["result"], "previous_outcome": row["completion_outcome"], "previous_closed_at": row["closed_at"]})
         return self.case(case_id)
 
     def identity(self, case_id, actor, status, note="", engine_model=None):
@@ -419,7 +442,7 @@ class WorkshopStore:
                         {"status": status, "ml_session_id": session_id})
         return self.case(case_id)
 
-    def stage(self, case_id, actor, stage, result=""):
+    def stage(self, case_id, actor, stage, result="", outcome="repaired", verification="", acknowledge_unrepaired=False):
         if stage not in STAGES:
             raise HTTPException(422, "Неизвестный этап")
         if stage == "completed" and not result.strip():
@@ -427,7 +450,22 @@ class WorkshopStore:
         with self.db(write=True) as db:
             row = self._case(db, case_id, writable=True)
             if stage == "completed":
-                self.control.closure_check(db, case_id)
+                if outcome not in ("repaired", "unrepaired"):
+                    raise HTTPException(422, "Выберите исход обращения")
+                if outcome == "repaired":
+                    if negative_result(result):
+                        raise HTTPException(409, "В отчёте указано, что ремонт не выполнен. Выберите «Закрыто без ремонта» либо уточните фактически выполненную работу")
+                    self.control.closure_check(db, case_id)
+                    if self.findings.snapshot(case_id, db) and (not verification.strip() or negative_result(verification)):
+                        raise HTTPException(409, "Запишите результат контрольной проверки после устранения дефектов")
+                else:
+                    if not acknowledge_unrepaired:
+                        raise HTTPException(409, "Подтвердите: ремонт не выполнен, готовность транспорта не подтверждена")
+                    if self.control.snapshot(case_id, db)["hold"]:
+                        raise HTTPException(409, "Сначала старший смены должен разобрать открытый инцидент")
+                    unresolved = [f["component"] for f in self.findings.snapshot(case_id, db) if f["status"] == "open"]
+                    self.control._notice(db, row["id"], actor, "unrepaired", f"Обращение {case_id} закрыто без ремонта. Отчёт: {result.strip()}. Открытые дефекты: {', '.join(unresolved) or 'см. незавершённый план'}. Готовность транспорта не подтверждена.")
+                db.execute("UPDATE repair_cases SET completion_outcome=?,completion_check=? WHERE id=?", (outcome, verification.strip(), row["id"]))
             if stage in ("diagnostics", "repair") and self.control.snapshot(case_id, db)["hold"]:
                 raise HTTPException(409, "Работы на паузе до разбора инцидента старшим смены")
             if stage in ("diagnostics", "repair", "waiting_parts") and (row["identity_status"] != "confirmed" or row["engine_model"] not in ENGINE_FUELS):
@@ -438,8 +476,8 @@ class WorkshopStore:
                        (stage, now() if stage == "completed" else None,
                         actor["id"] if stage == "completed" else None, result.strip() or None, row["id"]))
             self._event(db, row["id"], actor, "completed" if stage == "completed" else "stage",
-                        "Обращение завершено" if stage == "completed" else f"Этап: {STAGES[stage]}",
-                        {"from": row["stage"], "to": stage, "result": result.strip()})
+                        ("Закрыто без ремонта; неисправности сохраняются" if outcome == "unrepaired" else "Обращение завершено") if stage == "completed" else f"Этап: {STAGES[stage]}",
+                        {"from": row["stage"], "to": stage, "result": result.strip(), "outcome": outcome if stage == "completed" else None, "verification": verification.strip()})
         return self.case(case_id)
 
     def validate_agent_case(self, case_id, vehicle_id):
@@ -465,7 +503,7 @@ class WorkshopStore:
             return json.loads(row[0]) if row else None
 
     def save_agent_state(self, case_id, ml_session_id, state):
-        excluded = {"pending_images", "shown_figures", "shown_pages", "case_context", "meter_context", "control_actor", "control_context", "control_answer", "current_message"}
+        excluded = {"pending_images", "shown_figures", "shown_pages", "case_context", "meter_context", "control_actor", "control_context", "control_answer", "current_message", "pending_finding_id"}
         saved = {k: v for k, v in state.items() if k not in excluded}
         saved["history"] = saved.get("history", [])[-20:]
         with self.db(write=True) as db:

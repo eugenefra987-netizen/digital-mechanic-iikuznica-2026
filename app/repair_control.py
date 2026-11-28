@@ -105,8 +105,14 @@ class RepairControl:
             item["photos"] = [dict(r) for r in db.execute("SELECT id,mime,created_at FROM incident_photos WHERE incident_id=?", (item["id"],))]
         blockers = [f"Работа №{t['id']}: {t['title']}" for t in tasks if t["status"] not in ("done", "cancelled")]
         blockers += [f"Инцидент №{i['id']}: {i['title']}" for i in incidents if i["status"] == "open"]
+        findings = self.store.findings.snapshot(case_id, db)
+        blockers += [f"Дефект №{f['id']}: {f['component']} — нет подтверждённого результата" for f in findings if f["status"] == "open"]
+        prior_critical = [dict(r) for r in db.execute("""SELECT w.id,w.case_id,w.title FROM work_items w
+            JOIN repair_cases c ON c.id=w.case_id WHERE c.vehicle_id=? AND c.id!=?
+            AND w.severity='critical' AND w.status NOT IN ('done','cancelled')""", (row["vehicle_id"], row["id"]))]
+        blockers += [f"Критическая работа №{t['id']} из {self.store.case_number(t['case_id'])}: {t['title']}" for t in prior_critical]
         return {"tasks": tasks, "incidents": incidents, "hold": any(i["status"] == "open" for i in incidents),
-                "closure_blockers": blockers, "can_complete": not blockers}
+                "findings": findings, "closure_blockers": blockers, "can_complete": not blockers}
 
     def _add_task(self, db, pk, actor, title, component="", current_step="", expected_result="", severity="routine", origin="mechanic"):
         title = title.strip()[:700]

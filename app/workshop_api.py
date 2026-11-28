@@ -55,6 +55,26 @@ class Note(Input):
 class Stage(Input):
     stage: Literal["reception", "diagnostics", "repair", "waiting_parts", "completed"]
     result: str = Field(default="", max_length=6000)
+    outcome: Literal["repaired", "unrepaired"] = "repaired"
+    verification: str = Field(default="", max_length=4000)
+    acknowledge_unrepaired: bool = False
+
+
+class FindingDecision(Input):
+    action: Literal["resolved", "refuted"]
+    result: str = Field(min_length=1, max_length=4000)
+    verification: str = Field(default="", max_length=4000)
+
+
+class Availability(Input):
+    availability: Literal["unknown", "in_stock", "missing", "not_required"]
+    part_name: str = Field(default="", max_length=500)
+    quantity: int = Field(default=1, ge=1, le=100)
+
+
+class RequestResult(Input):
+    status: Literal["received", "cancelled"]
+    result: str = Field(min_length=1, max_length=4000)
 
 
 class WorkItem(Input):
@@ -172,6 +192,10 @@ def install_workshop(app: FastAPI, get_store, secure_cookie: bool):
     def continue_case(case_id: str, request: Request):
         return exclusive(case_id, lambda: get_store().continue_case(case_id, request.state.actor))
 
+    @app.post("/api/cases/{case_id}/reopen")
+    def reopen(case_id: str, body: Comment, request: Request):
+        return exclusive(case_id, lambda: get_store().reopen(case_id, request.state.actor, body.text))
+
     @app.post("/api/cases/{case_id}/identity")
     def identity(case_id: str, body: Identity, request: Request):
         return exclusive(case_id, lambda: get_store().identity(case_id, request.state.actor, **body.model_dump()))
@@ -232,3 +256,19 @@ def install_workshop(app: FastAPI, get_store, secure_cookie: bool):
     def acknowledge(notice_id: int, body: Comment, request: Request):
         get_store().control.acknowledge(request.state.actor, notice_id, body.text)
         return {"status": "reviewed"}
+
+    @app.post("/api/cases/{case_id}/findings/{finding_id}")
+    def finding_decision(case_id: str, finding_id: int, body: FindingDecision, request: Request):
+        return exclusive(case_id, lambda: get_store().findings.disposition(case_id, request.state.actor, finding_id, **body.model_dump()))
+
+    @app.post("/api/cases/{case_id}/findings/{finding_id}/parts")
+    def finding_parts(case_id: str, finding_id: int, body: Availability, request: Request):
+        return exclusive(case_id, lambda: get_store().findings.availability(case_id, request.state.actor, finding_id, **body.model_dump()))
+
+    @app.get("/api/parts-requests")
+    def parts_requests(request: Request):
+        return get_store().findings.requests(request.state.actor)
+
+    @app.post("/api/parts-requests/{request_id}")
+    def parts_result(request_id: int, body: RequestResult, request: Request):
+        return get_store().findings.request_result(request.state.actor, request_id, **body.model_dump())

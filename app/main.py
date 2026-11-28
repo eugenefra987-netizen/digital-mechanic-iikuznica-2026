@@ -122,6 +122,8 @@ TOOLS = [
      "input_schema": {"type": "object", "properties": {"kind": {"type": "string", "enum": ["damage", "found_defect", "unexpected", "teardown"]}, "severity": {"type": "string", "enum": ["high", "critical"]}, "title": {"type": "string"}, "quote": {"type": "string"}}, "required": ["kind", "severity", "title", "quote"]}},
     {"name": "decline_offtopic", "description": "Отклонить явно посторонний запрос без технического ответа. Не применять к уточнениям новичка, поиску страниц, описанию новых дефектов, вопросам безопасности и интерфейса. Сначала сообщать об опасных событиях через report_issue.",
      "input_schema": {"type": "object", "properties": {}}},
+    {"name": "record_finding", "description": "Сохранить сообщённый механиком конкретный дефект в постоянный реестр: узел, наблюдение и точная цитата текущего сообщения. Это обязательно для реального повреждения/неисправности, о которых механик рассказал в чате, если они ещё не записаны. Вопросы, гипотезы ML и текст руководства не являются обнаруженным дефектом. Не отмечает ремонт выполненным и не снимает инциденты.",
+     "input_schema": {"type": "object", "properties": {"quote": {"type": "string"}, "component": {"type": "string"}, "description": {"type": "string"}}, "required": ["quote", "component", "description"]}},
 ]
 RESPONSE_TOOLS = [
     {"type": "function", "name": tool["name"], "description": tool["description"],
@@ -337,10 +339,14 @@ def _call_tool(name: str, args: dict, state: dict, confirmed: bool) -> dict:
         if source["id"] not in pages:
             pages.append(source["id"])
         return {"shown": True, "source_id": source["id"], "manual": source["manual"], "pdf_page": source["pdf_page"]}
-    if name in ("propose_work", "report_issue", "decline_offtopic"):
+    if name in ("propose_work", "report_issue", "decline_offtopic", "record_finding"):
         if not case_id or not actor:
             return {"error": "Требуется авторизованное ремонтное обращение"}
         try:
+            if name == "record_finding":
+                finding_id = WORKSHOP.findings.record(case_id, actor, str(args.get("quote", "")), str(args.get("component", ""))[:300], str(args.get("description", ""))[:2000])
+                state["pending_finding_id"] = finding_id
+                return {"finding_id": finding_id, "rule": "Уточните наличие нужной детали. Запрос комплектовщику создаётся по ответу механика или кнопкой в карточке дефекта. Не утверждайте, что дефект устранён."}
             if name == "decline_offtopic":
                 state["control_answer"] = WORKSHOP.control.offtopic(case_id, actor, state["current_message"])
                 return {"declined": True}
@@ -410,6 +416,7 @@ def _system(state: dict, confirmed: bool) -> str:
 Веди механика по согласованной цели, узлу, текущему шагу и ожидаемому результату. Если план требует уточнения по найденным данным, предложи пункт через propose_work, затем попроси согласовать его в «План и инциденты». Не объявляй факт согласования или выполнения по одной реплике. Рабочие уточнения новичка разрешены. Явно посторонние разговоры отклоняй через decline_offtopic. Интернет-поиска нет: только предоставленные руководства.
 При сообщении о неожиданном опасном действии, критическом дефекте или серьёзном отклонении от плана СНАЧАЛА вызови report_issue. Уточняй обстоятельства нейтрально, отличай найденный дефект от причинённого повреждения. Не устанавливай виновность. Не продолжай инструкции по ремонту после постановки на паузу. Инциденты снимает старший, а выполнение работ подтверждают люди. Смена темы не отменяет критического дефекта.
 По просьбе показать страницу с приведённым указанием используй show_manual_page с идентификатором найденного источника — текстовая страница тоже поддерживается. Не говори, что показать PDF невозможно. Если источник ещё не найден, сначала search_manual. Если в результатах поиска ответа нет, скажи: «В предоставленных руководствах не удалось найти эти сведения». Это ограничение поиска, а не доказательство отсутствия сведений во всём документе. Не заменяй отсутствующие данные общими знаниями, интернетом или догадками; предложи уточнить запрос или предоставить нужное руководство.
+Каждый сообщённый механиком конкретный дефект должен быть записан через record_finding, если его ещё нет в постоянном реестре. Снятие паузы и ложный инцидент не опровергают другие дефекты. Уточняй наличие нужной детали; при отсутствии создаётся внутренняя потребность комплектовщику, который проверяет VIN/комплектацию, артикул, склад и поставщиков. Сам не ищи поставщиков и не покупай. Эта потребность отличается от заявки на дефектовку в Mock ТОиР. Получение детали не равно ремонту. Завершение «ремонт выполнен» требует устранения дефектов и результатов проверки; закрытие без ремонта сохраняет неисправности и отсутствие подтверждённой готовности машины.
 """
 
 
@@ -496,6 +503,7 @@ def _agent_turn(req: AgentRequest, state: dict | None = None):
     state = state if state is not None else _state(req.browser_id, req.vehicle_id, req.session_id)
     state["shown_figures"], state["pending_images"], state["shown_pages"] = [], {}, []
     state.pop("control_answer", None)
+    state.pop("pending_finding_id", None)
     sent_images = set()
     input_items: list[dict[str, Any]] = list(state["history"][-8:])
     input_items.append({"role": "user", "content": req.message})
@@ -576,6 +584,7 @@ def _agent_turn(req: AgentRequest, state: dict | None = None):
         ticket = db.execute("SELECT ticket_id FROM tickets WHERE vehicle_id=? AND session_id=?",
                             (req.vehicle_id, req.session_id)).fetchone()
     return {"answer": answer, "diagnosis": diagnosis,
+            "pending_finding_id": state.get("pending_finding_id"),
             "sources": list(state["sources"].values())[-6:], "draft": state["draft"],
             "figures": [state["sources"][sid] for sid in state["shown_figures"] if sid in state["sources"]],
             "pages": [state["sources"][sid] for sid in state["shown_pages"] if sid in state["sources"]],
@@ -630,13 +639,17 @@ def agent(req: AgentRequest, request: Request):
                          "text": e["body"][:1200], "data": e["payload"]} for e in relevant]}
         context = {"ml_session_id": req.session_id, "engine_model": case["engine_model"], 'turn_id':state['meter_context']['turn_id']}
         WORKSHOP.record(req.case_id, actor, "chat_user", req.message, context)
+        state["control_context"] = WORKSHOP.control.snapshot(req.case_id)
         try:
-            result = _agent_turn(req, state)
+            workflow_reply = WORKSHOP.findings.chat_reply(req.case_id, actor, req.message)
+            result = {**workflow_reply, "sources": [], "figures": [], "pages": [], "control_only": True} if workflow_reply else _agent_turn(req, state)
         except HTTPException:
             WORKSHOP.record(req.case_id, actor, "agent_error", "Не удалось получить ответ агента", context)
             raise
         result["source_context"] = req.case_id
         result["engine_model"] = case["engine_model"]
+        if not result.get("pending_finding_id"):
+            result["pending_finding_id"] = WORKSHOP.findings.pending_from_answer(req.case_id, result["answer"])
         result["control"] = WORKSHOP.control.snapshot(req.case_id)
         WORKSHOP.record(req.case_id, actor, "agent_reply", result["answer"], {**context, "response": result})
         return result
