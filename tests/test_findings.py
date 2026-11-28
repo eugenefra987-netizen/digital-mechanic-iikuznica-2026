@@ -42,12 +42,15 @@ def test_no_stock_creates_one_internal_request_and_waits_without_purchasing(clie
     no_model(monkeypatch);c=ready(client)
     report(client,store,c)
     r=say(client,c,'нет');assert r.status_code==200,r.text
-    assert 'ЗЧ-' in r.json()['answer']
+    assert r.json()['parts_draft']
+    draft=r.json()['parts_draft']
+    assert not store.findings.requests(client.actor)
+    client.post(f"/api/cases/{c['case_id']}/findings/{draft['finding_id']}/parts",json={'availability':'missing','part_name':draft['part_name'],'quantity':1,'submit':True}).raise_for_status()
     updated=store.case(c['case_id']);assert updated['stage']=='waiting_parts'
     f=updated['control']['findings'][0];req=f['requests'][0]
     assert req['status']=='requested' and req['part_name']=='Трубка рециркуляции (EGR)'
     p=f"/api/cases/{c['case_id']}/findings/{f['id']}/parts"
-    for _ in range(2):assert client.post(p,json={'availability':'missing','part_name':req['part_name']}).status_code==200
+    for _ in range(2):assert client.post(p,json={'availability':'missing','part_name':req['part_name'],'submit':True}).status_code==200
     assert len(store.findings.requests(client.actor))==1
     assert client.post('/api/parts-requests/'+str(req['id']),json={'status':'received','result':'Сам себе подтвердил'}).status_code==403
     senior=login_client('senior')
@@ -112,7 +115,7 @@ def test_questions_and_negated_observations_are_not_physical_findings(text):
 def test_unknown_stock_can_be_checked_later_without_charging_the_model(client,store,monkeypatch):
     no_model(monkeypatch);c=ready(client);report(client,store,c)
     r=say(client,c,'не проверено');assert r.json()['pending_finding_id']
-    assert 'ЗЧ-' in say(client,c,'нет').json()['answer']
+    assert say(client,c,'нет').json()['parts_draft']
 
 
 def test_new_case_does_not_hide_old_critical_work_after_unrepaired_closure(client,store):
@@ -130,7 +133,7 @@ def test_resumed_stock_question_from_model_binds_existing_finding(client,store,m
     response=say(client,c,'Что нужно для продолжения ремонта?')
     assert response.json()['pending_finding_id']
     no_model(monkeypatch)
-    assert 'ЗЧ-' in say(client,c,'нет').json()['answer']
+    assert say(client,c,'нет').json()['parts_draft']
 
 
 def test_reported_repair_requests_verification_instead_of_stock(client,store,monkeypatch):

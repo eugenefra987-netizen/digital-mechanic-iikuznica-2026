@@ -124,7 +124,13 @@ TOOLS = [
      "input_schema": {"type": "object", "properties": {}}},
     {"name": "record_finding", "description": "Сохранить сообщённый механиком конкретный дефект в постоянный реестр: узел, наблюдение и точная цитата текущего сообщения. Это обязательно для реального повреждения/неисправности, о которых механик рассказал в чате, если они ещё не записаны. Вопросы, гипотезы ML и текст руководства не являются обнаруженным дефектом. Не отмечает ремонт выполненным и не снимает инциденты.",
      "input_schema": {"type": "object", "properties": {"quote": {"type": "string"}, "component": {"type": "string"}, "description": {"type": "string"}}, "required": ["quote", "component", "description"]}},
+    {"name": "prepare_repair_item", "description": "Подготовить существующий пункт плана ремонта после поиска руководства: цель, последовательность шагов, ВСЕ запчасти и расходники, включая одноразовые уплотнения и точную смазку. Для каждого материала привести точную цитату найденного источника. Обозначение смазки/материала заполнять только если оно буквально есть в цитате; иначе оставить пустым и указать необходимость уточнения. Это предложение: работу и полноту состава подтвердит механик, затем проверит наличие. Не отправляет заявки, не начинает и не завершает ремонт.",
+     "input_schema": {"type": "object", "properties": {"work_id": {"type": "integer"}, "title": {"type": "string"},
+       "steps": {"type": "array", "items": {"type": "object", "properties": {"text": {"type": "string"}, "source_ids": {"type": "array", "items": {"type": "string"}}}, "required": ["text","source_ids"]}},
+       "materials": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "designation": {"type": "string"}, "quantity": {"type": "integer"}, "kind": {"type": "string", "enum": ["part","consumable"]}, "source_id": {"type": "string"}, "source_quote": {"type": "string"}}, "required": ["name","designation","quantity","kind","source_id","source_quote"]}}}, "required": ["work_id","title","steps","materials"]}},
 ]
+TOOLS.append({"name": "record_material_stock", "description": "Записать прямо сообщённое механиком наличие КОНКРЕТНОГО материала подготовленной операции. Не угадывать наличие по прошлым ремонтам. Нужны material_id из плана и точная цитата текущего сообщения. Отсутствие не отправляет заявку: механик отдельно подтверждает черновик. Получение со склада отмечается человеком отдельной кнопкой.",
+    "input_schema": {"type": "object", "properties": {"material_id": {"type": "integer"}, "availability": {"type": "string", "enum": ["unknown","in_stock","missing"]}, "quote": {"type": "string"}}, "required": ["material_id","availability","quote"]}})
 RESPONSE_TOOLS = [
     {"type": "function", "name": tool["name"], "description": tool["description"],
      "parameters": tool["input_schema"], "strict": False}
@@ -199,6 +205,9 @@ def _diagnose(state: dict) -> dict:
     result["description"], stripped = _clean_ml_description(result["description"])
     state["security_note_removed"] = stripped
     state["diagnosis"] = result
+    state["diagnosed_this_turn"] = True
+    if state.get("control_actor") and state.get("case_context", {}).get("case_id"):
+        WORKSHOP.flow.diagnostic(state["case_context"]["case_id"], state["control_actor"], state["session_id"], "analyzed", result=result)
     state["compatibility_warning"] = _compatibility_warning(actual, result)
     state["sources"] = {}
     state["draft"] = None
@@ -327,6 +336,25 @@ def _submit(state: dict, confirmed: bool) -> dict:
 def _call_tool(name: str, args: dict, state: dict, confirmed: bool) -> dict:
     case_id = state.get("case_context", {}).get("case_id")
     actor = state.get("control_actor")
+    if name == "record_material_stock":
+        quote = args.get("quote", "")
+        if args.get("availability") not in ("unknown","in_stock","missing"):
+            return {"error": "Получение детали подтверждается человеком отдельной кнопкой"}
+        if not case_id or not actor or not isinstance(quote,str) or not quote or quote not in state.get("current_message", "") or re.search(r"\bесли\b|\bдопустим\b|\bпредположим\b",quote,re.I):
+            return {"error": "Нужна точная цитата реального ответа механика о наличии"}
+        try:
+            c = WORKSHOP.flow.stock(case_id, actor, args.get("material_id"), args.get("availability"))
+            return {"recorded": True, "jobs": [{"id":j["id"],"status":j["status"]} for j in c["flow"]["jobs"] if j["managed"]], "request_not_sent": True}
+        except HTTPException as exc:
+            return {"error": exc.detail}
+    if name == "prepare_repair_item":
+        if not case_id or not actor:
+            return {"error": "Требуется действующее обращение"}
+        try:
+            case = WORKSHOP.flow.prepare(case_id, actor, args.get("work_id"), str(args.get("title", "")), args.get("steps", []), args.get("materials", []), state["sources"], True)
+            return {"prepared": True, "flow": case["flow"], "requires_mechanic_confirmation": True}
+        except HTTPException as exc:
+            return {"error": exc.detail}
     if case_id and WORKSHOP.control.snapshot(case_id)["hold"]:
         return {"error": "Ремонт приостановлен: старший смены должен разобрать инцидент. Не выдавать дальнейшие ремонтные указания."}
     if name == "show_manual_page":
@@ -416,7 +444,10 @@ def _system(state: dict, confirmed: bool) -> str:
 Веди механика по согласованной цели, узлу, текущему шагу и ожидаемому результату. Если план требует уточнения по найденным данным, предложи пункт через propose_work, затем попроси согласовать его в «План и инциденты». Не объявляй факт согласования или выполнения по одной реплике. Рабочие уточнения новичка разрешены. Явно посторонние разговоры отклоняй через decline_offtopic. Интернет-поиска нет: только предоставленные руководства.
 При сообщении о неожиданном опасном действии, критическом дефекте или серьёзном отклонении от плана СНАЧАЛА вызови report_issue. Уточняй обстоятельства нейтрально, отличай найденный дефект от причинённого повреждения. Не устанавливай виновность. Не продолжай инструкции по ремонту после постановки на паузу. Инциденты снимает старший, а выполнение работ подтверждают люди. Смена темы не отменяет критического дефекта.
 По просьбе показать страницу с приведённым указанием используй show_manual_page с идентификатором найденного источника — текстовая страница тоже поддерживается. Не говори, что показать PDF невозможно. Если источник ещё не найден, сначала search_manual. Если в результатах поиска ответа нет, скажи: «В предоставленных руководствах не удалось найти эти сведения». Это ограничение поиска, а не доказательство отсутствия сведений во всём документе. Не заменяй отсутствующие данные общими знаниями, интернетом или догадками; предложи уточнить запрос или предоставить нужное руководство.
-Каждый сообщённый механиком конкретный дефект должен быть записан через record_finding, если его ещё нет в постоянном реестре. Снятие паузы и ложный инцидент не опровергают другие дефекты. Уточняй наличие нужной детали; при отсутствии создаётся внутренняя потребность комплектовщику, который проверяет VIN/комплектацию, артикул, склад и поставщиков. Сам не ищи поставщиков и не покупай. Эта потребность отличается от заявки на дефектовку в Mock ТОиР. Получение детали не равно ремонту. Завершение «ремонт выполнен» требует устранения дефектов и результатов проверки; закрытие без ремонта сохраняет неисправности и отсутствие подтверждённой готовности машины.
+Каждый сообщённый механиком конкретный дефект должен быть записан через record_finding, если его ещё нет в постоянном реестре. Снятие паузы и ложный инцидент не опровергают другие дефекты. Уточняй наличие нужной детали; при отсутствии готовится черновик потребности, отправку отдельно подтверждает механик. Подбор выполняет комплектовщик, который проверяет VIN/комплектацию, артикул, склад и поставщиков. Сам не ищи поставщиков и не покупай. Эта потребность отличается от заявки на дефектовку в Mock ТОиР. Получение детали не равно ремонту. Завершение «ремонт выполнен» требует устранения дефектов и результатов проверки; закрытие без ремонта сохраняет неисправности и отсутствие подтверждённой готовности машины.
+Текущий рабочий процесс: {json.dumps(state.get('case_context', {}).get('repair_flow', {}), ensure_ascii=False)}.
+Порядок: идентификация → завершённый внешний осмотр → разбор выбранных записей/наблюдений → план ремонта → подготовка КАЖДОЙ операции → полный состав материалов → подтверждение механиком → проверка наличия → выбранная доступная работа → контроль результата. Дополнительное наблюдение добавляет новый пункт, а не перезаписывает осмотр. Записи ML в истории разных дат не являются автоматически одновременными неисправностями: обрабатывай включённые в текущее обращение, остальные предлагай добавить отдельно.
+Для подготовки операции используй search_manual, затем prepare_repair_item. Укажи все одноразовые материалы и точные обозначения по найденным страницам. Не подставляй универсальную смазку вместо указанной; если обозначение не найдено — честно укажи ограничение и запроси уточнение. До подтверждения состава и наличия не объявляй работу начатой. Недостающие материалы дают ЧЕРНОВИК потребности, отправка только отдельной кнопкой механика. Ожидает именно соответствующая операция; предложи готовые другие пункты, не останавливай всё обращение из-за одной детали. Ответ «есть на складе» ещё не означает «механик получил»; ожидаемая дата поставки — сообщение комплектовщика. Завершение текущей работы оставляет обращение открытым для продолжения ремонта.
 """
 
 
@@ -428,6 +459,11 @@ def home():
 @app.get("/assets/workshop.js")
 def workshop_script():
     return FileResponse(ROOT / "app" / "static" / "workshop.js", media_type="application/javascript", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/assets/repair-flow.js")
+def repair_flow_script():
+    return FileResponse(ROOT / "app" / "static" / "repair-flow.js", media_type="application/javascript", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/vehicles")
@@ -504,6 +540,7 @@ def _agent_turn(req: AgentRequest, state: dict | None = None):
     state["shown_figures"], state["pending_images"], state["shown_pages"] = [], {}, []
     state.pop("control_answer", None)
     state.pop("pending_finding_id", None)
+    state["diagnosed_this_turn"] = False
     sent_images = set()
     input_items: list[dict[str, Any]] = list(state["history"][-8:])
     input_items.append({"role": "user", "content": req.message})
@@ -584,6 +621,7 @@ def _agent_turn(req: AgentRequest, state: dict | None = None):
         ticket = db.execute("SELECT ticket_id FROM tickets WHERE vehicle_id=? AND session_id=?",
                             (req.vehicle_id, req.session_id)).fetchone()
     return {"answer": answer, "diagnosis": diagnosis,
+            "diagnosed_this_turn": state.get("diagnosed_this_turn", False),
             "pending_finding_id": state.get("pending_finding_id"),
             "sources": list(state["sources"].values())[-6:], "draft": state["draft"],
             "figures": [state["sources"][sid] for sid in state["shown_figures"] if sid in state["sources"]],
@@ -640,6 +678,12 @@ def agent(req: AgentRequest, request: Request):
         context = {"ml_session_id": req.session_id, "engine_model": case["engine_model"], 'turn_id':state['meter_context']['turn_id']}
         WORKSHOP.record(req.case_id, actor, "chat_user", req.message, context)
         state["control_context"] = WORKSHOP.control.snapshot(req.case_id)
+        with WORKSHOP.db() as db:
+            flow = WORKSHOP.flow.snapshot(req.case_id, db)
+        state["case_context"]["repair_flow"] = {"paused": flow["paused"], "pending_diagnostics": flow["pending_diagnostics"],
+            "diagnostics": [{k:d[k] for k in ("session_id","status","review")} for d in flow["diagnostics"]],
+            "jobs": [{"id":j["id"],"title":j["title"],"status":j["status"],"engine_model":j["engine_model"],"steps":j["steps"] if j["engine_model"]==case["engine_model"] else [],
+                      "materials":[{k:m[k] for k in ("id","name","designation","quantity","availability")} for m in j["materials"] if j["engine_model"]==case["engine_model"]]} for j in flow["jobs"] if j["managed"]]}
         try:
             workflow_reply = WORKSHOP.findings.chat_reply(req.case_id, actor, req.message)
             result = {**workflow_reply, "sources": [], "figures": [], "pages": [], "control_only": True} if workflow_reply else _agent_turn(req, state)
@@ -651,6 +695,11 @@ def agent(req: AgentRequest, request: Request):
         if not result.get("pending_finding_id"):
             result["pending_finding_id"] = WORKSHOP.findings.pending_from_answer(req.case_id, result["answer"])
         result["control"] = WORKSHOP.control.snapshot(req.case_id)
+        if result.get("diagnosed_this_turn"):
+            with WORKSHOP.db() as db:
+                remaining = [r[0] for r in db.execute("SELECT session_id FROM case_diagnostics WHERE case_id=? AND session_id!=? AND status NOT IN ('reviewed','not_applicable')",(WORKSHOP.case_pk(req.case_id),req.session_id))]
+            if remaining:
+                result["answer"] += "\n\nВ обращении остаются другие неразобранные записи: " + ", ".join(remaining) + ". Продолжите их разбор через «Диагностика». Они не считаются автоматически той же неисправностью."
         WORKSHOP.record(req.case_id, actor, "agent_reply", result["answer"], {**context, "response": result})
         return result
     finally:

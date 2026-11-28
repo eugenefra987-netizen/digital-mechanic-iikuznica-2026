@@ -70,11 +70,43 @@ class Availability(Input):
     availability: Literal["unknown", "in_stock", "missing", "not_required"]
     part_name: str = Field(default="", max_length=500)
     quantity: int = Field(default=1, ge=1, le=100)
+    submit: bool = False
 
 
 class RequestResult(Input):
-    status: Literal["received", "cancelled"]
+    status: Literal["available", "ordered", "received", "cancelled"]
     result: str = Field(min_length=1, max_length=4000)
+    eta: str = Field(default="", max_length=240)
+
+
+class Observation(Input):
+    text: str = Field(min_length=1, max_length=4000)
+    component: str = Field(default="", max_length=300)
+
+
+class DiagnosticReview(Input):
+    action: Literal["include", "reviewed", "not_applicable"]
+    review: str = Field(default="", max_length=4000)
+
+
+class PreparedWork(Input):
+    title: str = Field(min_length=1, max_length=700)
+    steps: list[dict] = Field(min_length=1, max_length=20)
+    materials: list[dict] = Field(default_factory=list, max_length=24)
+
+
+class RepairAction(Input):
+    action: Literal["approve", "start", "finish"]
+    result: str = Field(min_length=1, max_length=4000)
+    verification: str = Field(default="", max_length=4000)
+
+
+class MaterialStock(Input):
+    availability: Literal["unknown", "in_stock", "missing", "received"]
+
+
+class SupplySubmit(Input):
+    confirmed: bool
 
 
 class WorkItem(Input):
@@ -119,6 +151,8 @@ def install_workshop(app: FastAPI, get_store, secure_cookie: bool):
                 if request.method not in ("GET", "HEAD", "OPTIONS"):
                     if not hmac.compare_digest(request.headers.get("x-csrf-token", ""), actor["csrf_token"]):
                         return JSONResponse(status_code=403, content={"detail": "Профиль входа изменился. Обновите страницу перед продолжением", "code": "CSRF_INVALID"})
+                    if actor["role"] == "parts" and not (path.startswith("/api/parts-requests/") or path == "/api/auth/logout"):
+                        return JSONResponse(status_code=403, content={"detail": "Профиль комплектовщика предназначен для ответов по поставкам; ремонт ведёт механик", "code": "ROLE_NOT_ALLOWED"})
         response = await call_next(request)
         if path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
@@ -272,3 +306,40 @@ def install_workshop(app: FastAPI, get_store, secure_cookie: bool):
     @app.post("/api/parts-requests/{request_id}")
     def parts_result(request_id: int, body: RequestResult, request: Request):
         return get_store().findings.request_result(request.state.actor, request_id, **body.model_dump())
+
+    @app.post("/api/cases/{case_id}/observations")
+    def observation(case_id: str, body: Observation, request: Request):
+        return exclusive(case_id, lambda: get_store().flow.add_observation(case_id, request.state.actor, **body.model_dump()))
+
+    @app.post("/api/cases/{case_id}/diagnostics/{session_id}")
+    def diagnostic_review(case_id: str, session_id: str, body: DiagnosticReview, request: Request):
+        def run():
+            get_store().flow.diagnostic(case_id, request.state.actor, session_id, **body.model_dump())
+            return get_store().case(case_id)
+        return exclusive(case_id, run)
+
+    @app.post("/api/cases/{case_id}/repair/{work_id}/prepare")
+    def prepare_repair(case_id: str, work_id: int, body: PreparedWork, request: Request):
+        return exclusive(case_id, lambda: get_store().flow.prepare(case_id, request.state.actor, work_id, **body.model_dump()))
+
+    @app.post("/api/cases/{case_id}/repair/{work_id}/action")
+    def repair_action(case_id: str, work_id: int, body: RepairAction, request: Request):
+        return exclusive(case_id, lambda: get_store().flow.action(case_id, request.state.actor, work_id, **body.model_dump()))
+
+    @app.post("/api/cases/{case_id}/materials/{material_id}")
+    def material_stock(case_id: str, material_id: int, body: MaterialStock, request: Request):
+        return exclusive(case_id, lambda: get_store().flow.stock(case_id, request.state.actor, material_id, **body.model_dump()))
+
+    @app.get("/api/cases/{case_id}/repair/{work_id}/supply-draft")
+    def supply_draft(case_id: str, work_id: int, request: Request):
+        return get_store().flow.request(case_id, request.state.actor, work_id)
+
+    @app.post("/api/cases/{case_id}/repair/{work_id}/supply")
+    def supply_submit(case_id: str, work_id: int, body: SupplySubmit, request: Request):
+        if not body.confirmed:
+            raise HTTPException(409, "Механик должен отдельно подтвердить отправку")
+        return exclusive(case_id, lambda: get_store().flow.request(case_id, request.state.actor, work_id, True))
+
+    @app.post("/api/cases/{case_id}/pause-work")
+    def pause_work(case_id: str, body: Comment, request: Request):
+        return exclusive(case_id, lambda: get_store().flow.pause(case_id, request.state.actor, body.text))

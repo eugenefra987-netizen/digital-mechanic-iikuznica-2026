@@ -18,6 +18,7 @@ from fastapi import HTTPException
 from app.costs import create_schema as create_cost_schema
 from app.repair_control import RepairControl, create_schema as create_repair_schema, explicit_issue
 from app.findings import Findings, create_schema as create_finding_schema, negative_result
+from app.repair_flow import RepairFlow, create_schema as create_flow_schema
 
 
 DEMO_USERS = (
@@ -25,6 +26,7 @@ DEMO_USERS = (
     ("nechaev", "Нечаев Пётр Сергеевич", "Механик"),
     ("stepanov", "Степанов Степан Степанович", "Механик"),
     ("senior", "Сидоров Алексей Николаевич", "Старший смены"),
+    ("sklad", "Орлов Олег Викторович", "Комплектовщик"),
 )
 STAGES = {"reception": "Приёмка", "diagnostics": "Диагностика", "repair": "Ремонт",
           "waiting_parts": "Ожидание запчастей", "completed": "Завершено"}
@@ -82,6 +84,7 @@ class WorkshopStore:
         self._dummy_hash = None
         self.control = RepairControl(self)
         self.findings = Findings(self)
+        self.flow = RepairFlow(self)
 
     def initialize(self):
         with self._init_lock:
@@ -145,12 +148,14 @@ class WorkshopStore:
                 create_cost_schema(db)
                 create_repair_schema(db)
                 create_finding_schema(db)
+                create_flow_schema(db)
                 if self.demo_password:
                     for login, full_name, title in DEMO_USERS:
                         if not db.execute("SELECT 1 FROM masters WHERE login=?", (login,)).fetchone():
                             db.execute("INSERT INTO masters(login,full_name,job_title,password_hash) VALUES(?,?,?,?)",
                                        (login, full_name, title, password_hash(self.demo_password)))
                     db.execute("UPDATE masters SET role='supervisor' WHERE login='senior' AND is_demo=1")
+                    db.execute("UPDATE masters SET role='parts' WHERE login='sklad' AND is_demo=1")
                 for index, vehicle in enumerate(self.vehicles.values(), 1):
                     db.execute("INSERT OR IGNORE INTO vehicle_passports VALUES(?,?)",
                                (vehicle["vehicle_id"], json.dumps(demo_profile(vehicle, index), ensure_ascii=False)))
@@ -257,7 +262,9 @@ class WorkshopStore:
         cursor = db.execute("INSERT INTO case_events(case_id,actor_id,auth_session_id,kind,body,payload,created_at) VALUES(?,?,?,?,?,?,?)",
                    (case_pk, actor["id"], actor["auth_session_id"], kind, body, json.dumps(payload or {}, ensure_ascii=False), now()))
         self.findings.capture_event(db, cursor.lastrowid)
+        self.flow.observe(db, cursor.lastrowid)
         db.execute("UPDATE repair_cases SET updated_at=?,version=version+1 WHERE id=?", (now(), case_pk))
+        return cursor.lastrowid
 
     def _case_json(self, db, row) -> dict:
         result = dict(row)
@@ -314,6 +321,7 @@ class WorkshopStore:
                (vehicle_id, created, created, actor["id"], assigned["id"], mileage, complaint, vehicle["engine_model"], vehicle["fuel"]))
             pk = cursor.lastrowid
             self._event(db, pk, actor, "created", "Обращение создано", {"mileage": mileage, "complaint": complaint, "assigned_to": assigned["full_name"]})
+            self.flow.resume(db, pk, actor)
         issue = explicit_issue(complaint)
         if issue:
             self.control.report(self.case_number(pk), actor, **issue)
@@ -330,6 +338,7 @@ class WorkshopStore:
             latest = db.execute("SELECT payload FROM case_events WHERE case_id=? AND kind='chat_user' ORDER BY id DESC LIMIT 1", (row["id"],)).fetchone()
             result["last_ml_session_id"] = json.loads(latest[0]).get("ml_session_id") if latest else None
             result["control"] = self.control.snapshot(case_id, db)
+            result["flow"] = self.flow.snapshot(case_id, db)
         return result
 
     def continue_case(self, case_id: str, actor) -> dict:
@@ -337,6 +346,7 @@ class WorkshopStore:
             row = self._case(db, case_id, writable=True)
             previous = self._master(db, row["assigned_to"], False)
             db.execute("UPDATE repair_cases SET assigned_to=? WHERE id=?", (actor["id"], row["id"]))
+            self.flow.resume(db, row["id"], actor)
             self._event(db, row["id"], actor, "continued", "Работа с обращением продолжена",
                         {"previous_assignee": previous["full_name"], "assigned_to": actor["full_name"]})
         return self.case(case_id)
@@ -351,7 +361,10 @@ class WorkshopStore:
                 raise HTTPException(409, "Обращение уже открыто")
             stage = "diagnostics" if row["identity_status"] == "confirmed" and row["inspection_status"] != "pending" else "reception"
             db.execute("UPDATE repair_cases SET stage=?,closed_at=NULL,closed_by=NULL,result=NULL,completion_outcome=NULL,completion_check=NULL WHERE id=?", (stage, row["id"]))
+            self.flow.resume(db, row["id"], actor)
             self._event(db, row["id"], actor, "reopened", "Обращение возобновлено старшим смены", {"reason": reason.strip(), "previous_result": row["result"], "previous_outcome": row["completion_outcome"], "previous_closed_at": row["closed_at"]})
+        if row["selected_ml_session"] and row["engine_model"] == self.vehicles[row["vehicle_id"]]["engine_model"]:
+            self.flow.diagnostic(case_id, actor, row["selected_ml_session"])
         return self.case(case_id)
 
     def identity(self, case_id, actor, status, note="", engine_model=None):
@@ -378,6 +391,8 @@ class WorkshopStore:
             if changed:
                 db.execute("DELETE FROM case_agent_state WHERE case_id=?", (row["id"],))
                 db.execute("UPDATE repair_cases SET acoustic_status='pending',selected_ml_session=NULL WHERE id=?", (row["id"],))
+                db.execute("UPDATE case_diagnostics SET status='not_applicable',review='Запись прежней комплектации исключена из текущего разбора после смены двигателя',updated_by=?,updated_at=? WHERE case_id=? AND engine_model!=? AND status NOT IN ('reviewed','not_applicable')", (actor["id"],now(),row["id"],engine))
+                db.execute("UPDATE work_items SET status='materials_check',scope_confirmed=0,materials_confirmed=0 WHERE case_id=? AND managed=1 AND engine_model!=? AND status NOT IN ('done','cancelled')", (row["id"],engine))
             labels = {"confirmed": "Двигатель и топливо подтверждены", "discrepancy": "Отмечено расхождение комплектации", "unknown": "Комплектацию пока не удалось определить"}
             self._event(db, row["id"], actor, "identity", labels[status],
                         {"status": status, "note": note, "engine_model": engine, "fuel": fuel,
@@ -394,6 +409,8 @@ class WorkshopStore:
             clean = []
         with self.db(write=True) as db:
             row = self._case(db, case_id, writable=True)
+            if row["inspection_status"] != "pending":
+                raise HTTPException(409, "Внешний осмотр уже завершён. Добавьте новое наблюдение, не переписывая завершённый этап")
             if row["identity_status"] != "confirmed" or row["engine_model"] not in ENGINE_FUELS:
                 raise HTTPException(409, "Сначала определите и подтвердите двигатель")
             db.execute("""UPDATE repair_cases SET inspection_status=?,inspection_items=?,
@@ -440,6 +457,8 @@ class WorkshopStore:
                        (status, session_id, row["id"]))
             self._event(db, row["id"], actor, "acoustic", "Выбрана акустическая проверка" if session_id else "Работа без акустической проверки",
                         {"status": status, "ml_session_id": session_id})
+        if session_id:
+            self.flow.diagnostic(case_id, actor, session_id)
         return self.case(case_id)
 
     def stage(self, case_id, actor, stage, result="", outcome="repaired", verification="", acknowledge_unrepaired=False):
@@ -447,6 +466,8 @@ class WorkshopStore:
             raise HTTPException(422, "Неизвестный этап")
         if stage == "completed" and not result.strip():
             raise HTTPException(422, "Опишите результат перед завершением обращения")
+        if stage == "repair":
+            return self.flow.build_plan(case_id, actor)
         with self.db(write=True) as db:
             row = self._case(db, case_id, writable=True)
             if stage == "completed":
@@ -485,6 +506,8 @@ class WorkshopStore:
             row = self._case(db, case_id, writable=True)
             if row["vehicle_id"] != vehicle_id:
                 raise HTTPException(409, "Машина не соответствует обращению")
+            if row["work_paused"]:
+                raise HTTPException(409, "Текущая работа приостановлена. Нажмите «Продолжить работу», ремонт остаётся открытым")
             if row["identity_status"] != "confirmed" or row["engine_model"] not in ENGINE_FUELS:
                 raise HTTPException(409, "Подтвердите двигатель и топливо перед работой с агентом")
             if row["inspection_status"] == "pending":
@@ -503,7 +526,7 @@ class WorkshopStore:
             return json.loads(row[0]) if row else None
 
     def save_agent_state(self, case_id, ml_session_id, state):
-        excluded = {"pending_images", "shown_figures", "shown_pages", "case_context", "meter_context", "control_actor", "control_context", "control_answer", "current_message", "pending_finding_id"}
+        excluded = {"pending_images", "shown_figures", "shown_pages", "case_context", "meter_context", "control_actor", "control_context", "control_answer", "current_message", "pending_finding_id", "diagnosed_this_turn"}
         saved = {k: v for k, v in state.items() if k not in excluded}
         saved["history"] = saved.get("history", [])[-20:]
         with self.db(write=True) as db:

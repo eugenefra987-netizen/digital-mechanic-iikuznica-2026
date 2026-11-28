@@ -63,7 +63,6 @@ def create_schema(db):
       part_name TEXT NOT NULL, quantity INTEGER NOT NULL, requested_by INTEGER NOT NULL,
       status TEXT NOT NULL DEFAULT 'requested', created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL, result TEXT NOT NULL DEFAULT '', updated_by INTEGER NOT NULL);
-    CREATE UNIQUE INDEX IF NOT EXISTS active_parts_finding ON parts_requests(finding_id) WHERE status='requested';
     CREATE INDEX IF NOT EXISTS findings_vehicle ON repair_findings(vehicle_id,id);
     """)
     # Recover explicit historical observations with their original source/author.
@@ -152,13 +151,17 @@ class Findings:
             row, f = self._finding(db, case_id, finding_id)
             if action == "resolved" and self.store.control.snapshot(case_id, db)["hold"]:
                 raise HTTPException(409, "Сначала старший смены должен разобрать инцидент")
-            if db.execute("SELECT 1 FROM parts_requests WHERE finding_id=? AND status='requested'", (finding_id,)).fetchone():
+            if db.execute("SELECT 1 FROM parts_requests WHERE finding_id=? AND status IN ('requested','available','ordered')", (finding_id,)).fetchone():
                 raise HTTPException(409, "Сначала отметьте получение запчасти либо отмените потребность с обоснованием")
             db.execute("UPDATE repair_findings SET status=?,resolution=?,verification=?,resolved_by=?,resolved_in_case=?,updated_at=? WHERE id=?", (action, result.strip(), verification.strip(), actor["id"], row["id"], now(), finding_id))
+            if action == "refuted":
+                db.execute("UPDATE work_items SET status='cancelled',result=?,updated_by=?,updated_at=? WHERE finding_id=? AND status NOT IN ('done','cancelled')", (result.strip(),actor["id"],now(),finding_id))
+            else:
+                db.execute("UPDATE work_items SET status='done',result=?,updated_by=?,updated_at=? WHERE finding_id=? AND task_type='diagnostic' AND status NOT IN ('done','cancelled')", (result.strip(),actor["id"],now(),finding_id))
             self.store._event(db, row["id"], actor, "finding_reviewed", "Дефект устранён" if action == "resolved" else "Наблюдение опровергнуто старшим", {"finding_id": finding_id, "result": result.strip(), "verification": verification.strip(), "status": action})
         return self.store.case(case_id)
 
-    def availability(self, case_id, actor, finding_id, availability, part_name, quantity=1):
+    def availability(self, case_id, actor, finding_id, availability, part_name, quantity=1, submit=False):
         if availability not in ("in_stock", "missing", "unknown", "not_required") or not 1 <= quantity <= 100:
             raise HTTPException(422, "Укажите наличие и количество")
         if availability in ("in_stock", "missing") and not part_name.strip():
@@ -167,20 +170,20 @@ class Findings:
             row, f = self._finding(db, case_id, finding_id)
             db.execute("UPDATE repair_findings SET parts_availability=?,part_name=?,updated_at=? WHERE id=?", (availability, part_name.strip(), now(), finding_id))
             request_id = None
-            if availability == "missing":
-                old = db.execute("SELECT id,part_name,quantity FROM parts_requests WHERE finding_id=? AND status='requested'", (finding_id,)).fetchone()
+            if availability == "missing" and submit:
+                old = db.execute("SELECT id,part_name,quantity FROM parts_requests WHERE finding_id=? AND material_id IS NULL AND status IN ('requested','available','ordered')", (finding_id,)).fetchone()
                 if old and (old[1] != part_name.strip() or old[2] != quantity):
                     raise HTTPException(409, "Уже есть заявка с другим составом. Сначала комплектовщик должен отменить прежнюю потребность с обоснованием")
                 request_id = old[0] if old else db.execute("""INSERT INTO parts_requests(case_id,finding_id,vehicle_id,part_name,quantity,requested_by,created_at,updated_at,updated_by)
                    VALUES(?,?,?,?,?,?,?,?,?)""", (row["id"], finding_id, row["vehicle_id"], part_name.strip()[:500], quantity, actor["id"], now(), now(), actor["id"])).lastrowid
                 db.execute("UPDATE repair_cases SET stage='waiting_parts' WHERE id=?", (row["id"],))
-            self.store._event(db, row["id"], actor, "parts_availability", "Уточнено наличие запчасти" + (f"; заявка комплектовщику ЗЧ-{request_id:06d}" if request_id else ""), {"finding_id": finding_id, "availability": availability, "part_name": part_name.strip(), "quantity": quantity, "request_id": request_id, "no_purchase": True})
+            self.store._event(db, row["id"], actor, "parts_availability", "Уточнено наличие запчасти" + (f"; заявка комплектовщику ЗЧ-{request_id:06d}" if request_id else ""), {"finding_id": finding_id, "availability": availability, "part_name": part_name.strip(), "quantity": quantity, "request_id": request_id, "no_purchase": True, "draft_only": not submit})
         return self.store.case(case_id)
 
     def requests(self, actor):
         with self.store.db() as db:
-            rows = [dict(r) for r in db.execute("""SELECT p.*,m.full_name AS author,c.engine_model FROM parts_requests p
-              JOIN masters m ON m.id=p.requested_by JOIN repair_cases c ON c.id=p.case_id ORDER BY p.id DESC LIMIT 200""")]
+            rows = [dict(r) for r in db.execute("""SELECT p.*,m.full_name AS author,COALESCE(NULLIF(w.engine_model,''),c.engine_model) AS engine_model FROM parts_requests p
+              JOIN masters m ON m.id=p.requested_by JOIN repair_cases c ON c.id=p.case_id LEFT JOIN work_items w ON w.id=p.work_id ORDER BY p.id DESC LIMIT 200""")]
             for r in rows:
                 r["case_number"] = self.store.case_number(r["case_id"])
                 r["request_number"] = f"ЗЧ-{r['id']:06d}"
@@ -203,6 +206,10 @@ class Findings:
                     + ("Назначение трубки взято из контекста — подтвердите нужный узел в карточке. " if found['inferred'] else "")
                     + f"Есть ли в наличии деталь для узла «{found['component']}»? Ответьте «есть», «нет» или «не проверено». При отсутствии сформирую внутреннюю заявку комплектовщику; подбор артикула и закупку выполняет человек.", "pending_finding_id": found["id"]}
         if waiting:
+            with self.store.db() as db:
+                planned = db.execute("SELECT id FROM work_items WHERE case_id=? AND finding_id=? AND managed=1 AND status NOT IN ('done','cancelled')", (self.store.case_pk(case_id),waiting["id"])).fetchone()
+            if planned:
+                return {"answer": f"Для дефекта уже есть пункт ремонта №{planned[0]}. Проверьте его полный состав запчастей и расходников в плане. Отсутствующие позиции попадут в черновик потребности; отправка — после вашего подтверждения. Другие готовые операции можно выполнять отдельно."}
             clean = message.strip().casefold().strip(".! ")
             availability = ("missing" if re.fullmatch(r"нет|нет\s+в\s+наличии|нет\s+на\s+складе|(?:детали|трубки|запчасти)\s+нет(?:\s+на\s+складе)?", clean) else
                             "in_stock" if re.fullmatch(r"да|есть|есть\s+в\s+наличии|есть\s+на\s+складе", clean) else
@@ -211,8 +218,7 @@ class Findings:
                 case = self.availability(case_id, actor, waiting["id"], availability, waiting["component"])
                 f = next(f for f in case["control"]["findings"] if f["id"] == waiting["id"])
                 if availability == "missing":
-                    request = next(r for r in f["requests"] if r["status"] == "requested")
-                    answer = f"Сформирована заявка ЗЧ-{request['id']:06d} комплектовщику: {request['part_name']}, {request['quantity']} шт. Обращение переведено в ожидание запчастей. Это внутренняя потребность, покупки и поиска поставщиков не было. Получение детали ещё не означает устранения дефекта — после ремонта нужно записать выполненную работу и проверку."
+                    return {"answer": f"Отсутствие детали записано: {f['part_name']}. Подготовлен черновик потребности. Проверьте состав и подтвердите отправку комплектовщику кнопкой под ответом. Для полной операции в плане проверьте также расходники и остальные материалы; остальные доступные работы можно продолжить.", "parts_draft": {"finding_id": f["id"], "part_name": f["part_name"], "quantity": 1}}
                 else:
                     answer = "Наличие записано: " + ("деталь есть." if availability == "in_stock" else "наличие пока не проверено.") + " Дефект остаётся открытым. Порядок работ уточните по руководству; выполнение и контрольный результат запишите в карточке дефекта."
                 return {"answer": answer, **({"pending_finding_id": waiting["id"]} if availability == "unknown" else {})}
@@ -226,18 +232,32 @@ class Findings:
         matched = [f for f in findings if (re.search(r"\begr\b|егр|рециркуляц", f["component"], re.I) and re.search(r"\begr\b|егр|рециркуляц", answer, re.I)) or f["component"].casefold() in answer.casefold()]
         return matched[0]["id"] if len(matched) == 1 else findings[0]["id"] if len(findings) == 1 else None
 
-    def request_result(self, actor, request_id, status, result):
-        self.store.control.supervisor(actor)
-        if status not in ("received", "cancelled") or not result.strip():
+    def request_result(self, actor, request_id, status, result, eta=""):
+        with self.store.db() as db:
+            if self.store._master(db, actor["id"])["role"] not in ("supervisor", "parts"):
+                raise HTTPException(403, "Ответ по заявке записывает комплектовщик или старший смены")
+        if status not in ("available", "ordered", "received", "cancelled") or not result.strip():
             raise HTTPException(422, "Укажите результат получения или причину отмены")
+        if status == "ordered" and not eta.strip():
+            raise HTTPException(422, "Укажите ожидаемый срок поставки")
         with self.store.db(write=True) as db:
             r = db.execute("SELECT * FROM parts_requests WHERE id=?", (request_id,)).fetchone()
             if not r:
                 raise HTTPException(404, "Заявка не найдена")
-            if r["status"] != "requested":
+            if r["status"] not in ("requested", "available", "ordered"):
                 raise HTTPException(409, "Заявка уже рассмотрена")
-            db.execute("UPDATE parts_requests SET status=?,result=?,updated_by=?,updated_at=? WHERE id=?", (status, result.strip(), actor["id"], now(), request_id))
+            if r["material_id"] and status == "received" and self.store._master(db,actor["id"])["role"] == "parts":
+                raise HTTPException(403, "Комплектовщик отмечает готовность к выдаче; получение отмечает механик")
+            if r["work_id"] and status != "cancelled":
+                engines = db.execute("SELECT w.engine_model,c.engine_model FROM work_items w JOIN repair_cases c ON c.id=w.case_id WHERE w.id=?",(r["work_id"],)).fetchone()
+                if engines[0] != engines[1]:
+                    raise HTTPException(409, "Комплектация изменилась; отмените прежнюю потребность и подготовьте актуальный состав")
+            db.execute("UPDATE parts_requests SET status=?,result=?,eta=?,updated_by=?,updated_at=? WHERE id=?", (status, result.strip(), eta.strip(), actor["id"], now(), request_id))
             if status == "received":
                 db.execute("UPDATE repair_findings SET parts_availability='in_stock' WHERE id=?", (r["finding_id"],))
-            self.store._event(db, r["case_id"], actor, "parts_request_result", "Запчасть получена" if status == "received" else "Потребность отменена", {"request_id": request_id, "result": result.strip(), "defect_not_resolved": True})
+            if r["material_id"]:
+                db.execute("UPDATE repair_materials SET availability=?,updated_by=?,updated_at=? WHERE id=?", ("missing" if status == "cancelled" else status, actor["id"], now(), r["material_id"]))
+                self.store.flow._refresh(db, r["work_id"])
+            label = {"available": "Деталь есть на складе — можно получить", "ordered": "Деталь заказана; ожидается " + eta.strip(), "received": "Получение детали подтверждено", "cancelled": "Потребность отменена"}[status]
+            self.store._event(db, r["case_id"], actor, "parts_request_result", f"{r['part_name']}: {label}", {"request_id": request_id, "work_id": r["work_id"], "result": result.strip(), "eta": eta.strip(), "status": status, "defect_not_resolved": True})
         return {"status": status}

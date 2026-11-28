@@ -111,6 +111,7 @@ class RepairControl:
             JOIN repair_cases c ON c.id=w.case_id WHERE c.vehicle_id=? AND c.id!=?
             AND w.severity='critical' AND w.status NOT IN ('done','cancelled')""", (row["vehicle_id"], row["id"]))]
         blockers += [f"Критическая работа №{t['id']} из {self.store.case_number(t['case_id'])}: {t['title']}" for t in prior_critical]
+        blockers += [f"Не разобрана запись {r[0]}" for r in db.execute("SELECT session_id FROM case_diagnostics WHERE case_id=? AND status NOT IN ('reviewed','not_applicable')", (row["id"],))]
         return {"tasks": tasks, "incidents": incidents, "hold": any(i["status"] == "open" for i in incidents),
                 "findings": findings, "closure_blockers": blockers, "can_complete": not blockers}
 
@@ -142,6 +143,8 @@ class RepairControl:
                 return
             texts = ([row["complaint"]] if row["complaint"].strip() else []) + json.loads(row["inspection_items"])
             for text in texts[:12]:
+                if db.execute("SELECT 1 FROM repair_findings WHERE case_id=? AND quote=?", (row["id"], text)).fetchone():
+                    continue
                 self._add_task(db, row["id"], actor, f"Проверить замечание: {text[:600]}", current_step="Уточнить наблюдение и согласовать проверку по руководству", expected_result="Записаны результаты проверки и дальнейшее решение", origin="reception")
             self.store._event(db, row["id"], actor, "plan_initialized", "Создан план по заявленным замечаниям")
 
@@ -153,6 +156,8 @@ class RepairControl:
             task = db.execute("SELECT * FROM work_items WHERE id=? AND case_id=?", (work_id, row["id"])).fetchone()
             if not task:
                 raise HTTPException(404, "Пункт плана не найден")
+            if task["managed"]:
+                raise HTTPException(409, "Используйте карточку операции: нужны проверка комплектности, начало работы и контрольный результат")
             role = self.store._master(db, actor["id"])["role"]
             if task["status"] in ("done", "cancelled"):
                 raise HTTPException(409, "Этот пункт уже закрыт. Добавьте новую работу")
@@ -287,6 +292,9 @@ class RepairControl:
 
     def closure_check(self, db, case_id):
         control = self.snapshot(case_id, db)
+        pending = db.execute("SELECT session_id FROM case_diagnostics WHERE case_id=? AND status NOT IN ('reviewed','not_applicable')", (self.store.case_pk(case_id),)).fetchall()
+        if pending:
+            raise HTTPException(409, "Не завершён разбор включённых записей: " + ", ".join(r[0] for r in pending))
         if control["closure_blockers"]:
             raise HTTPException(409, "Завершение ремонта заблокировано: " + "; ".join(control["closure_blockers"][:6]))
 
