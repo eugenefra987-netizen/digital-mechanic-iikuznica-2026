@@ -8,6 +8,10 @@ __pycache__/
 
 # Документы заказчика и производные текстовые индексы не публикуются.
 *.pdf
+# Собственная сопроводительная документация, без страниц руководств заказчика.
+!/docs/submission/digital-mechanic-presentation.pdf
+!/docs/submission/digital-mechanic-product-note.pdf
+!/docs/submission/digital-mechanic-onepager.pdf
 # Карточки машин, результаты диагностики и справочники из материалов задачи.
 /data/*.json
 private_data/

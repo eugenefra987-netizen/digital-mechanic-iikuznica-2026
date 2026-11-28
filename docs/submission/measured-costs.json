@@ -1,0 +1,62 @@
+{
+  "measured_dates": "2026-11-27/2026-11-28",
+  "application_version": "69e6012",
+  "unit_note": "A repair case can contain many assistant requests; a request can contain several provider calls. These are examples, not population averages.",
+  "measurements": [
+    {
+      "scenario": "Диагностический запрос",
+      "model": "gpt-6.2-sol",
+      "assistant_requests": 1,
+      "provider_calls": 3,
+      "unpriced_calls": 0,
+      "totals": {
+        "input_tokens": 7765,
+        "cached_tokens": 0,
+        "write_30m_tokens": 2630,
+        "write_12h_tokens": 0,
+        "output_tokens": 360,
+        "reasoning_tokens": 0,
+        "usd_nano": 20445000,
+        "rub_nano": 1682889285
+      }
+    },
+    {
+      "scenario": "Страницы и отсутствие сведений",
+      "model": "gpt-6.2-sol",
+      "assistant_requests": 2,
+      "provider_calls": 6,
+      "unpriced_calls": 0,
+      "totals": {
+        "input_tokens": 27626,
+        "cached_tokens": 7093,
+        "write_30m_tokens": 5318,
+        "write_12h_tokens": 0,
+        "output_tokens": 343,
+        "reasoning_tokens": 0,
+        "usd_nano": 47864300,
+        "rub_nano": 3939854126
+      }
+    },
+    {
+      "scenario": "Подготовка операции ремонта",
+      "model": "gpt-6.2-sol",
+      "assistant_requests": 1,
+      "provider_calls": 3,
+      "unpriced_calls": 0,
+      "totals": {
+        "input_tokens": 20814,
+        "cached_tokens": 3926,
+        "write_30m_tokens": 7380,
+        "write_12h_tokens": 0,
+        "output_tokens": 1206,
+        "reasoning_tokens": 0,
+        "usd_nano": 49918600,
+        "rub_nano": 4108949723
+      }
+    }
+  ],
+  "fx_rub_per_usd": "82.3130",
+  "fx_date": "2026-11-26",
+  "price_source": "https://developers.openai.com/api/docs/models/gpt-6.2-sol",
+  "fx_source": "https://www.cbr.ru/currency_base/daily/?UniDbQuery.Posted=True&UniDbQuery.To=26.11.2026"
+}
